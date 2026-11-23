@@ -16,6 +16,7 @@ utils.o: utils.c utils.h
 
 format:
 	astyle --indent=tab --recursive "*.c" "*.h"
+	find . -type f -name '*.orig' -delete
 
 clean:
 	rm -f *.o
