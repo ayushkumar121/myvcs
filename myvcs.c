@@ -21,7 +21,7 @@ typedef struct {
 	const char* type;
 	size_t size;
 	uint8_t* data;
-    void* base; // this is what needs to be freed / malloced
+	void* base; // this is what needs to be freed / malloced
 } Object;
 
 enum {
@@ -72,8 +72,8 @@ struct TreeNode {
 };
 
 typedef struct {
-    size_t length;
-    const char* data;
+	size_t length;
+	const char* data;
 } Token;
 
 #define EMPTY_INDEX ((Index){.version = 2})
@@ -137,9 +137,9 @@ int main(int argc, char** argv) {
 	} else if (strcmp(subcommand, "write-tree") == 0) {
 		myvcs_write_tree(&args);
 	} else if (strcmp(subcommand, "commit") == 0) {
-	    myvcs_commit(&args);
+		myvcs_commit(&args);
 	} else if (strcmp(subcommand, "log") == 0) {
-	    myvcs_log(&args);
+		myvcs_log(&args);
 	} else {
 		fprintf(stderr, "error: unknown subcommand %s\n", subcommand);
 		exit(1);
@@ -152,8 +152,8 @@ void myvcs_init(Args* args) {
 	(void)args;
 
 	if (folder_exists(DATABASE_DIRECTORY)) {
-	    fprintf(stderr, "error: repository already exists\n");
-	    exit(1);
+		fprintf(stderr, "error: repository already exists\n");
+		exit(1);
 	}
 
 	if (mkdir(DATABASE_DIRECTORY, 0777) != 0 && errno != EEXIST) {
@@ -279,12 +279,12 @@ void myvcs_cat_file(Args* args) {
 		exit(1);
 	}
 
-    Object object = myvcs_object_load(hex);
+	Object object = myvcs_object_load(hex);
 
 	switch (cat_op) {
 	case CAT_OP_TYPE:
 		fputs(object.type, stdout);
-	    fputc('\n', stdout);
+		fputc('\n', stdout);
 		break;
 	case CAT_OP_SIZE:
 		fprintf(stdout, "%zu\n", object.size);
@@ -332,10 +332,10 @@ void myvcs_add_file(Args* args) {
 			exit(1);
 		}
 
-	    if (normal_path[0] == '/') {
-	        fprintf(stderr, "error: absolute paths are not supported\n");
-	        exit(1);
-	    }
+		if (normal_path[0] == '/') {
+			fprintf(stderr, "error: absolute paths are not supported\n");
+			exit(1);
+		}
 
 		size_t db_directory_len = sizeof(DATABASE_DIRECTORY)-1;
 		if (strncmp(normal_path, DATABASE_DIRECTORY, db_directory_len) == 0 &&
@@ -432,355 +432,392 @@ void myvcs_write_tree(Args* args) {
 	(void)args;
 
 	Index index = myvcs_index_read();
-    if (index.count > 0) {
-        TreeNode* root = myvcs_tree_build(index, 0, index.count, 0);
-        myvcs_tree_write(root);
-        char hex[41];
-        hash_to_string(root->hash, hex);
-        fprintf(stdout, "%s\n", hex);
-    }
+	if (index.count > 0) {
+		TreeNode* root = myvcs_tree_build(index, 0, index.count, 0);
+		myvcs_tree_write(root);
+		char hex[41];
+		hash_to_string(root->hash, hex);
+		fprintf(stdout, "%s\n", hex);
+	}
 }
 
 void myvcs_commit(Args* args) {
-    const char* arg;
-    const char* message = NULL;
+	const char* arg;
+	const char* message = NULL;
 
-    // Argument parsing
-    while ((arg = args_next(args)) != NULL) {
-        if (arg[0] == '-') {
-            if (strcmp(arg, "-m") == 0) {
-                message = args_next(args);
-            } else {
-                fprintf(stderr, "error: unsupported flag '%s'\n", arg);
-                exit(1);
-            }
-        } else {
-            fprintf(stderr, "error: unexpected argument '%s'\n", arg);
-            exit(1);
-        }
-    }
+	// Argument parsing
+	while ((arg = args_next(args)) != NULL) {
+		if (arg[0] == '-') {
+			if (strcmp(arg, "-m") == 0) {
+				message = args_next(args);
+			} else {
+				fprintf(stderr, "error: unsupported flag '%s'\n", arg);
+				exit(1);
+			}
+		} else {
+			fprintf(stderr, "error: unexpected argument '%s'\n", arg);
+			exit(1);
+		}
+	}
 
-    if (message == NULL) {
-        fprintf(stderr, "error: commit requires a message\n");
-        exit(1);
-    }
+	if (message == NULL) {
+		fprintf(stderr, "error: commit requires a message\n");
+		exit(1);
+	}
 
-    Index index = myvcs_index_read();
-    if (index.count == 0) {
-        fprintf(stderr, "error: nothing to commit\n");
-        exit(1);
-    }
+	Index index = myvcs_index_read();
+	if (index.count == 0) {
+		fprintf(stderr, "error: nothing to commit\n");
+		exit(1);
+	}
 
-    TreeNode* root = myvcs_tree_build(index, 0, index.count, 0);
-    myvcs_tree_write(root);
+	TreeNode* root = myvcs_tree_build(index, 0, index.count, 0);
+	myvcs_tree_write(root);
 
-    char tree_hex[41];
-    hash_to_string(root->hash, tree_hex);
+	char tree_hex[41];
+	hash_to_string(root->hash, tree_hex);
 
-    time_t now = time(NULL);
+	time_t now = time(NULL);
 
-    char tz[6];
-    strftime(tz, sizeof(tz), "%z", localtime(&now));
+	char tz[6];
+	strftime(tz, sizeof(tz), "%z", localtime(&now));
 
-    Buffer head_file = buffer_from_file(DATABASE_DIRECTORY "/HEAD");
-    if (memcmp(head_file.data, "ref: ", 5) == 0) {
-        const size_t db_dir_len = strlen(DATABASE_DIRECTORY);
-        const size_t ref_len = db_dir_len + 1 + head_file.size - 6;
-        char* ref = malloc(ref_len + 1);
+	Buffer head_file = buffer_from_file(DATABASE_DIRECTORY "/HEAD");
+	if (memcmp(head_file.data, "ref: ", 5) == 0) {
+		const size_t db_dir_len = strlen(DATABASE_DIRECTORY);
+		const size_t ref_len = db_dir_len + 1 + head_file.size - 6;
+		char* ref = malloc(ref_len + 1);
 
-        memcpy(ref, DATABASE_DIRECTORY, db_dir_len);
-        ref[db_dir_len] = '/';
-        memcpy(ref + db_dir_len + 1, head_file.data + 5, head_file.size - 6);
-        ref[ref_len] = '\0';
+		memcpy(ref, DATABASE_DIRECTORY, db_dir_len);
+		ref[db_dir_len] = '/';
+		memcpy(ref + db_dir_len + 1, head_file.data + 5, head_file.size - 6);
+		ref[ref_len] = '\0';
 
-        Buffer ref_file = {0};
-        char parent_hash[41];
-        bool hash_parent = false;
+		Buffer ref_file = {0};
+		char parent_hash[41];
+		bool hash_parent = false;
 
-        if (file_exists(ref)) {
-            hash_parent = true;
+		if (file_exists(ref)) {
+			hash_parent = true;
 
-            // read parent commit
-            ref_file = buffer_from_file(ref);
-            if (ref_file.size != 41) {
-                fprintf(stderr, "error: corrupted ref\n");
-                exit(1);
-            }
-            memcpy(parent_hash, ref_file.data, 40);
-            parent_hash[40] = '\0';
+			// read parent commit
+			ref_file = buffer_from_file(ref);
+			if (ref_file.size != 41) {
+				fprintf(stderr, "error: corrupted ref\n");
+				exit(1);
+			}
+			memcpy(parent_hash, ref_file.data, 40);
+			parent_hash[40] = '\0';
 
-            Object parent_commit_object = myvcs_object_load(parent_hash);
-            if (strcmp(parent_commit_object.type, "commit") != 0) {
-                fprintf(stderr, "error: ref stored unknown object\n");
-                exit(1);
-            }
+			Object parent_commit_object = myvcs_object_load(parent_hash);
+			if (strcmp(parent_commit_object.type, "commit") != 0) {
+				fprintf(stderr, "error: ref stored unknown object\n");
+				exit(1);
+			}
 
-            uint8_t* space = memchr(parent_commit_object.data, ' ', parent_commit_object.size);
-            if (space == NULL) {
-                fprintf(stderr, "error: corrupted commit\n");
-                exit(1);
-            }
+			uint8_t* space = memchr(parent_commit_object.data, ' ', parent_commit_object.size);
+			if (space == NULL) {
+				fprintf(stderr, "error: corrupted commit\n");
+				exit(1);
+			}
 
-            if (parent_commit_object.data + parent_commit_object.size - space < 41) {
-                fprintf(stderr, "error: corrupted commit\n");
-                exit(1);
-            }
+			if (parent_commit_object.data + parent_commit_object.size - space < 41) {
+				fprintf(stderr, "error: corrupted commit\n");
+				exit(1);
+			}
 
-            char parent_tree_hex[41];
-            memcpy(parent_tree_hex, space+1, 40);
-            parent_tree_hex[40] = '\0';
+			char parent_tree_hex[41];
+			memcpy(parent_tree_hex, space+1, 40);
+			parent_tree_hex[40] = '\0';
 
-            if (memcmp(parent_tree_hex, tree_hex, 40) == 0) {
-                fprintf(stderr, "error: nothing to commit\n");
-                exit(1);
-            }
+			if (memcmp(parent_tree_hex, tree_hex, 40) == 0) {
+				fprintf(stderr, "error: nothing to commit\n");
+				exit(1);
+			}
 
-            free(parent_commit_object.base);
-        }
+			free(parent_commit_object.base);
+		}
 
-        const char* author_name = myvcs_author_name();
-        const char* author_email = myvcs_author_email();
+		const char* author_name = myvcs_author_name();
+		const char* author_email = myvcs_author_email();
 
-        if (author_name == NULL || author_email == NULL) {
-            fprintf(stderr, "error: env MYVCS_AUTHOR_NAME and MYVCS_AUTHOR_EMAIL are required for commit\n");
-            exit(1);
-        }
+		if (author_name == NULL || author_email == NULL) {
+			fprintf(stderr, "error: env MYVCS_AUTHOR_NAME and MYVCS_AUTHOR_EMAIL are required for commit\n");
+			exit(1);
+		}
 
-        const char* committer_name = myvcs_committer_name();
-        if (committer_name == NULL) {
-            committer_name = author_name;
-        }
-        const char* committer_email = myvcs_committer_email();
-        if (committer_email == NULL) {
-            committer_email = author_email;
-        }
+		const char* committer_name = myvcs_committer_name();
+		if (committer_name == NULL) {
+			committer_name = author_name;
+		}
+		const char* committer_email = myvcs_committer_email();
+		if (committer_email == NULL) {
+			committer_email = author_email;
+		}
 
-        char parent_line[64] = "";
-        if (hash_parent) snprintf(parent_line, sizeof(parent_line), "parent %.*s\n", 40, parent_hash);
+		char parent_line[64] = "";
+		if (hash_parent) snprintf(parent_line, sizeof(parent_line), "parent %.*s\n", 40, parent_hash);
 
-        size_t n1 = snprintf(NULL, 0, "tree %s\n%sauthor %s <%s> %lld %s\ncommitter %s <%s> %lld %s\n\n%s\n",
-                             tree_hex, parent_line,
-                             author_name, author_email, (long long)now, tz,
-                             committer_name, committer_email, (long long)now, tz,
-                             message);
+		size_t n1 = snprintf(NULL, 0, "tree %s\n%sauthor %s <%s> %lld %s\ncommitter %s <%s> %lld %s\n\n%s\n",
+		                     tree_hex, parent_line,
+		                     author_name, author_email, (long long)now, tz,
+		                     committer_name, committer_email, (long long)now, tz,
+		                     message);
 
-        size_t n2 = snprintf(NULL, 0, "commit %zu", n1);
+		size_t n2 = snprintf(NULL, 0, "commit %zu", n1);
 
-        size_t commit_object_size = n2+n1+1;
-        char* commit_object_data = malloc(commit_object_size+1);
-        if (commit_object_data == NULL) {
-            fprintf(stderr, "error: could not allocate memory for commit\n");
-            exit(1);
-        }
+		size_t commit_object_size = n2+n1+1;
+		char* commit_object_data = malloc(commit_object_size+1);
+		if (commit_object_data == NULL) {
+			fprintf(stderr, "error: could not allocate memory for commit\n");
+			exit(1);
+		}
 
-        snprintf(commit_object_data, commit_object_size, "commit %zu", n1);
+		snprintf(commit_object_data, commit_object_size, "commit %zu", n1);
 
-        snprintf(commit_object_data+n2+1, n1+1, "tree %s\n%sauthor %s <%s> %lld %s\ncommitter %s <%s> %lld %s\n\n%s\n",
-                 tree_hex, parent_line,
-                 author_name, author_email, (long long)now, tz,
-                 committer_name, committer_email, (long long)now, tz,
-                 message);
+		snprintf(commit_object_data+n2+1, n1+1, "tree %s\n%sauthor %s <%s> %lld %s\ncommitter %s <%s> %lld %s\n\n%s\n",
+		         tree_hex, parent_line,
+		         author_name, author_email, (long long)now, tz,
+		         committer_name, committer_email, (long long)now, tz,
+		         message);
 
-        uint8_t commit_hash[20];
-        sha1(commit_object_size, (uint8_t*)commit_object_data, commit_hash);
+		uint8_t commit_hash[20];
+		sha1(commit_object_size, (uint8_t*)commit_object_data, commit_hash);
 
-        Object commit_object = (Object){"commit", commit_object_size, (uint8_t*)commit_object_data, commit_object_data};
+		Object commit_object = (Object) {
+			"commit", commit_object_size, (uint8_t*)commit_object_data, commit_object_data
+		};
 
-        char commit_hex[41];
-        hash_to_string(commit_hash, commit_hex);
+		char commit_hex[41];
+		hash_to_string(commit_hash, commit_hex);
 
-        myvcs_object_write(commit_hex, commit_object);
-        free(commit_object_data);
+		myvcs_object_write(commit_hex, commit_object);
+		free(commit_object_data);
 
-        FILE* f = fopen(ref, "wb");
-        if (f == NULL) {
-            fprintf(stderr, "error: could not open '%s' for writing\n", ref);
-            exit(1);
-        }
-        fprintf(f, "%s\n", commit_hex);
-        fclose(f);
+		FILE* f = fopen(ref, "wb");
+		if (f == NULL) {
+			fprintf(stderr, "error: could not open '%s' for writing\n", ref);
+			exit(1);
+		}
+		fprintf(f, "%s\n", commit_hex);
+		fclose(f);
 
-        if (ref_file.data != NULL) free(ref_file.data);
-        free(ref);
+		if (ref_file.data != NULL) free(ref_file.data);
+		free(ref);
 
-    } else {
-        fprintf(stderr, "error: in DETACHED state checkout to a branch to commit\n");
-        exit(1);
-    }
-    free(head_file.data);
+	} else {
+		fprintf(stderr, "error: in DETACHED state checkout to a branch to commit\n");
+		exit(1);
+	}
+	free(head_file.data);
 }
 
 void myvcs_log(Args* args) {
-    (void)args;
+	(void)args;
 
-    char commit_hash[41];
+	char commit_hash[41];
 
-    Buffer head_file = buffer_from_file(DATABASE_DIRECTORY "/HEAD");
-    if (memcmp(head_file.data, "ref: ", 5) == 0) {
-        const size_t db_dir_len = strlen(DATABASE_DIRECTORY);
-        const size_t ref_len = db_dir_len + 1 + head_file.size - 6;
-        char* ref = malloc(ref_len + 1);
+    char* branch_name = NULL;
 
-        memcpy(ref, DATABASE_DIRECTORY, db_dir_len);
-        ref[db_dir_len] = '/';
-        memcpy(ref + db_dir_len + 1, head_file.data + 5, head_file.size - 6);
-        ref[ref_len] = '\0';
+	Buffer head_file = buffer_from_file(DATABASE_DIRECTORY "/HEAD");
+	if (memcmp(head_file.data, "ref: ", 5) == 0) {
+		const size_t db_dir_len = strlen(DATABASE_DIRECTORY);
+		const size_t ref_len = db_dir_len + 1 + head_file.size - 6;
+		char* ref = malloc(ref_len + 1);
 
-        // Open ref file
-        if (file_exists(ref)) {
-            Buffer ref_file = ref_file = buffer_from_file(ref);
-            if (ref_file.size != 41) {
-                fprintf(stderr, "error: corrupted ref\n");
-                exit(1);
-            }
+		memcpy(ref, DATABASE_DIRECTORY, db_dir_len);
+		ref[db_dir_len] = '/';
+		memcpy(ref + db_dir_len + 1, head_file.data + 5, head_file.size - 6);
+		ref[ref_len] = '\0';
 
-            // Find commit hash
-            memcpy(commit_hash, ref_file.data, 40);
-            commit_hash[40] = '\0';
-        } else {
-            // no commits yet
-            fprintf(stderr, "error: your current branch does not have any commits yet\n");
-            exit(0);
-        }
-    } else {
-        if (head_file.size != 41) {
-            fprintf(stderr, "error: corrupted head\n");
-            exit(1);
-        }
+	    branch_name = strrchr(ref, '/') + 1;
 
-        memcpy(commit_hash, head_file.data, 40);
-        commit_hash[40] = '\0';
-    }
+		// Open ref file
+		if (file_exists(ref)) {
+			Buffer ref_file = buffer_from_file(ref);
+			if (ref_file.size != 41) {
+				fprintf(stderr, "error: corrupted ref\n");
+				exit(1);
+			}
 
-    while (true) {
-        bool hash_parent = false;
-        Object commit_object = myvcs_object_load(commit_hash);
-        if (strcmp(commit_object.type, "commit") != 0) {
-            fprintf(stderr, "error: broken commit hash\n");
-            exit(1);
-        }
+			// Find commit hash
+			memcpy(commit_hash, ref_file.data, 40);
+			commit_hash[40] = '\0';
 
-        fprintf(stdout, "commit %s\n", commit_hash);
+		    free(ref_file.data);
+		} else {
+			// no commits yet
+			fprintf(stderr, "error: your current branch does not have any commits yet\n");
+			exit(0);
+		}
+	} else {
+		if (head_file.size != 41) {
+			fprintf(stderr, "error: corrupted head\n");
+			exit(1);
+		}
 
-        Token token;
-        const char* commit_message = (const char*)commit_object.data;
-        size_t commit_message_size = commit_object.size;
+		memcpy(commit_hash, head_file.data, 40);
+		commit_hash[40] = '\0';
+	}
 
-        // consume "tree" <tree_hash>\n
-        if (token_parser_next(&commit_message, &commit_message_size, '\n').length == 0) goto corrupt;
+    bool head_commit = true;
 
-        // next line
-        token = token_parser_next(&commit_message, &commit_message_size, '\n');
-        if (token.length == 0) goto corrupt;
+	while (true) {
+		bool hash_parent = false;
+		Object commit_object = myvcs_object_load(commit_hash);
+		if (strcmp(commit_object.type, "commit") != 0) {
+			fprintf(stderr, "error: broken commit hash\n");
+			exit(1);
+		}
 
-        const char* author_line;
-        size_t author_line_length;
+	    if (head_commit && branch_name  && isatty(1)) {
+	        fprintf(stdout, "commit %s (HEAD -> %s)\n", commit_hash, branch_name);
+	    } else {
+	        fprintf(stdout, "commit %s\n", commit_hash);
+	    }
 
-        if (memcmp(token.data, "parent", 6) == 0) {
-            hash_parent = true;
+		Token token;
+		const char* commit_message = (const char*)commit_object.data;
+		size_t commit_message_size = commit_object.size;
 
-            const char* space = memchr(token.data, ' ', token.length);
-            if (space == NULL)  goto corrupt;
+		// consume "tree" <tree_hash>\n
+		if (token_parser_next(&commit_message, &commit_message_size, '\n').length == 0) goto corrupt;
 
-            memcpy(commit_hash, space+1, 40); // We have parent for next iteration
+		// next line
+		token = token_parser_next(&commit_message, &commit_message_size, '\n');
+		if (token.length == 0) goto corrupt;
 
-            token = token_parser_next(&commit_message, &commit_message_size, '\n');
-            author_line = token.data;
-            author_line_length = token.length;
-        } else {
-            author_line = token.data;
-            author_line_length = token.length;
-        }
+		const char* author_line;
+		size_t author_line_length;
 
-        if (token_parser_next(&author_line, &author_line_length, ' ').length == 0) goto corrupt;
+		if (memcmp(token.data, "parent", 6) == 0) {
+			hash_parent = true;
 
-        token = token_parser_next(&author_line, &author_line_length, ' ');
-        if (token.length == 0) goto corrupt;
+			const char* space = memchr(token.data, ' ', token.length);
+			if (space == NULL)  goto corrupt;
 
-        const char* author_name = token.data;
-        size_t author_name_length = token.length;
+			memcpy(commit_hash, space+1, 40); // We have parent for next iteration
 
-        token = token_parser_next(&author_line, &author_line_length, ' ');
-        if (token.length == 0) goto corrupt;
+			token = token_parser_next(&commit_message, &commit_message_size, '\n');
+			author_line = token.data;
+			author_line_length = token.length;
+		} else {
+			author_line = token.data;
+			author_line_length = token.length;
+		}
 
-        const char* author_email = token.data;
-        size_t author_email_length = token.length;
+		if (token_parser_next(&author_line, &author_line_length, ' ').length == 0) goto corrupt;
 
-        fprintf(stdout, "Author: %.*s %.*s\n", (int)author_name_length, author_name, (int)author_email_length, author_email);
+		token = token_parser_next(&author_line, &author_line_length, '<');
+		if (token.length == 0) goto corrupt;
 
-        token = token_parser_next(&author_line, &author_line_length, ' ');
-        if (token.length == 0) goto corrupt;
+		const char* author_name = token.data;
+		size_t author_name_length = token.length;
 
-        const char* timestamp = token.data;
-        time_t commit_timestamp = strtoll(timestamp, NULL, 10);
+		token = token_parser_next(&author_line, &author_line_length, '>');
+		if (token.length == 0) goto corrupt;
 
-        char timestamp_formatted[50];
-        strftime(timestamp_formatted, sizeof(timestamp_formatted), "%a %b %d %H:%M:%S %Y", localtime(&commit_timestamp));
+		const char* author_email = token.data;
+		size_t author_email_length = token.length;
 
-        token = token_parser_next(&author_line, &author_line_length, '\n');
-        if (token.length == 0) goto corrupt;
+		fprintf(stdout, "Author: %.*s<%.*s>\n", (int)author_name_length, author_name, (int)author_email_length, author_email);
 
-        const char* tz = token.data;
-        size_t tz_length = token.length;
+		// skipping space
+		token_parser_next(&author_line, &author_line_length, ' ');
 
-        fprintf(stdout, "Date:   %s %.*s\n", timestamp_formatted, (int)tz_length, tz);
+		token = token_parser_next(&author_line, &author_line_length, ' ');
+		if (token.length == 0) goto corrupt;
 
-        // skipping commiter line
-        if (token_parser_next(&commit_message, &commit_message_size, '\n').length == 0) goto corrupt;
+		const char* timestamp = token.data;
+		time_t commit_timestamp = strtoll(timestamp, NULL, 10);
 
-        // empty line
-        token_parser_next(&commit_message, &commit_message_size, '\n');
+		token = token_parser_next(&author_line, &author_line_length, '\n');
+		if (token.length == 0) goto corrupt;
 
-        // Rest of the message (excluding new line)
-        fprintf(stdout, "\n    %.*s\n", (int)commit_message_size-1, commit_message);
+		const char* tz = token.data;
+		size_t tz_length = token.length;
 
-        free(commit_object.base);
-        if (!hash_parent) break;
-        fputc('\n', stdout);
-    }
+		if (tz_length != 5 || (tz[0] != '+' && tz[0] != '-')) goto corrupt;
+		for (int i = 1; i < 5; i++) if (tz[i] < '0' || tz[i] > '9') goto corrupt;
 
-    return;
+		int hh = (tz[1] - '0') * 10 + (tz[2] - '0');
+		int mm = (tz[3] - '0') * 10 + (tz[4] - '0');
+		long offset = (long)hh * 3600 + (long)mm * 60;
+		if (tz[0] == '-') offset = -offset;
+
+		time_t local = commit_timestamp + offset;
+		struct tm tm;
+		if (gmtime_r(&local, &tm) == NULL) goto corrupt;
+
+		char timestamp_formatted[64];
+		if (strftime(timestamp_formatted, sizeof(timestamp_formatted), "%a %b %d %H:%M:%S %Y", &tm) == 0) goto corrupt;
+
+		fprintf(stdout, "Date:   %s %.*s\n", timestamp_formatted, (int)tz_length, tz);
+
+		// skipping commiter line
+		if (token_parser_next(&commit_message, &commit_message_size, '\n').length == 0) goto corrupt;
+
+		// skipping empty line
+		token_parser_next(&commit_message, &commit_message_size, '\n');
+
+		// Rest of the message (excluding new line)
+		fputc('\n', stdout);
+		while (commit_message_size > 0) {
+			token = token_parser_next(&commit_message, &commit_message_size, '\n');
+			fprintf(stdout, "    %.*s\n", (int)token.length, token.data);
+		}
+
+		free(commit_object.base);
+		if (!hash_parent) break;
+		fputc('\n', stdout);
+
+	    head_commit = false;
+	}
+
+	return;
 
 corrupt:
-    fprintf(stderr, "error: incomplete commit message\n");
-    exit(1);
+	fprintf(stderr, "error: incomplete / corrupted commit message\n");
+	exit(1);
 }
 
 // Helpers
 
 Object myvcs_object_load(const char hex[41]) {
-    char path[OBJECT_PATH_LENGTH];
-    snprintf(path, sizeof(path), DATABASE_DIRECTORY "/objects/%c%c/%s", hex[0], hex[1], hex+2);
+	char path[OBJECT_PATH_LENGTH];
+	snprintf(path, sizeof(path), DATABASE_DIRECTORY "/objects/%c%c/%s", hex[0], hex[1], hex+2);
 
-    Buffer compressed = buffer_from_file(path);
-    Buffer uncompressed = zlib_uncompress(compressed.size, compressed.data);
-    free(compressed.data);
+	Buffer compressed = buffer_from_file(path);
+	Buffer uncompressed = zlib_uncompress(compressed.size, compressed.data);
+	free(compressed.data);
 
-    uint8_t* header_end = memchr(uncompressed.data, '\0', uncompressed.size);
-    if (header_end == NULL) {
-        fprintf(stderr, "error: corrupted object\n");
-        exit(1);
-    }
-    size_t header_size = header_end - (uint8_t *)uncompressed.data;
+	uint8_t* header_end = memchr(uncompressed.data, '\0', uncompressed.size);
+	if (header_end == NULL) {
+		fprintf(stderr, "error: corrupted object\n");
+		exit(1);
+	}
+	size_t header_size = header_end - (uint8_t *)uncompressed.data;
 
-    char* header = uncompressed.data;
-    uint8_t* content = uncompressed.data + header_size + 1;
-    size_t content_len = uncompressed.size - header_size - 1;
+	char* header = uncompressed.data;
+	uint8_t* content = uncompressed.data + header_size + 1;
+	size_t content_len = uncompressed.size - header_size - 1;
 
-    char* space = memchr(header, ' ', header_size);
-    if (space == NULL) {
-        fprintf(stderr, "error: corrupted header\n");
-        exit(1);
-    }
+	char* space = memchr(header, ' ', header_size);
+	if (space == NULL) {
+		fprintf(stderr, "error: corrupted header\n");
+		exit(1);
+	}
 
-    size_t declared = strtoull(space + 1, NULL, 10);
-    if (declared != content_len) {
-        fprintf(stderr, "error: corrupt object (size mismatch)\n");
-        exit(1);
-    }
+	size_t declared = strtoull(space + 1, NULL, 10);
+	if (declared != content_len) {
+		fprintf(stderr, "error: corrupt object (size mismatch)\n");
+		exit(1);
+	}
 
-    char* type = strndup(header, space - header);
-    return (Object){type, content_len, content, uncompressed.data};
+	char* type = strndup(header, space - header);
+	return (Object) {
+		type, content_len, content, uncompressed.data
+	};
 }
 
 Object myvcs_object_create_from_file(const char* type, const char* file_path) {
@@ -957,13 +994,12 @@ Index myvcs_index_read(void) {
 
 	// Reading hash
 	fread(index.hash, 20, 1, f);
+	fclose(f);
 
 	char hex[41];
 	hash_to_string(index.hash, hex);
 
 	// TODO: verify checksum
-
-	fclose(f);
 
 	return index;
 }
@@ -1212,10 +1248,10 @@ TreeNode* myvcs_tree_build(Index index, size_t start, size_t end, size_t prefix_
 void myvcs_tree_write(TreeNode* root) {
 	assert(root != NULL);
 
-    char hex[41];
-    hash_to_string(root->hash, hex);
+	char hex[41];
+	hash_to_string(root->hash, hex);
 
-    myvcs_object_write(hex, root->object);
+	myvcs_object_write(hex, root->object);
 
 	for (size_t i = 0; i < root->children.length; i++) {
 		TreeNode* node = root->children.items[i];
@@ -1235,7 +1271,7 @@ void myvcs_tree_print(Object object, FILE* f) {
 		}
 		const uint32_t mode = strtoul((char*)object.data + offset, NULL, 8);
 
-	    const uint8_t* end = object.data + object.size;
+		const uint8_t* end = object.data + object.size;
 		const char* name = space + 1;
 		const char* nul = memchr(name, '\0', end - (uint8_t*)name);
 		if (nul == NULL || (size_t)(end - ((uint8_t*)nul + 1)) < 20) {
@@ -1256,66 +1292,72 @@ void myvcs_tree_print(Object object, FILE* f) {
 }
 
 char* myvcs_author_name(void) {
-    char* val = getenv("MYVCS_AUTHOR_NAME");
-    if (val != NULL) {
-        return val;
-    }
-    return getenv("GIT_AUTHOR_NAME");
+	char* val = getenv("MYVCS_AUTHOR_NAME");
+	if (val != NULL) {
+		return val;
+	}
+	return getenv("GIT_AUTHOR_NAME");
 }
 
 char* myvcs_author_email(void) {
-    char* val = getenv("MYVCS_AUTHOR_EMAIL");
-    if (val != NULL) {
-        return val;
-    }
-    return getenv("GIT_AUTHOR_EMAIL");
+	char* val = getenv("MYVCS_AUTHOR_EMAIL");
+	if (val != NULL) {
+		return val;
+	}
+	return getenv("GIT_AUTHOR_EMAIL");
 }
 
 char* myvcs_committer_name(void) {
-    char* val = getenv("MYVCS_COMMITTER_NAME");
-    if (val != NULL) {
-        return val;
-    }
-    return getenv("GIT_COMMITTER_NAME");
+	char* val = getenv("MYVCS_COMMITTER_NAME");
+	if (val != NULL) {
+		return val;
+	}
+	return getenv("GIT_COMMITTER_NAME");
 }
 
 char* myvcs_committer_email(void) {
-    char* val = getenv("MYVCS_COMMITTER_EMAIL");
-    if (val != NULL) {
-        return val;
-    }
-    return getenv("GIT_COMMITTER_EMAIL");
+	char* val = getenv("MYVCS_COMMITTER_EMAIL");
+	if (val != NULL) {
+		return val;
+	}
+	return getenv("GIT_COMMITTER_EMAIL");
 }
 
 // Generic helpers
 
 Token token_parser_next(const char** message, size_t* length, char delim) {
-    assert(message != NULL);
-    assert(length != NULL);
+	assert(message != NULL);
+	assert(length != NULL);
 
-    const char* pos = memchr(*message, delim, *length);
-    if (pos == NULL) {
-        return (Token){*length, *message};
-    }
+	const char* pos = memchr(*message, delim, *length);
+	if (pos == NULL) {
+	    const Token token = (Token) {
+	        *length, *message
+        };
+	    *length = 0;
+		return token;
+	}
 
-    const Token token = (Token){pos - *message, *message};
-    const char* end = *message + *length;
-    if (end > pos + 1) {
-        *message = pos + 1;
-        *length = *length - (token.length+1);
-    } else {
-        *length = 0;
-    }
+	const Token token = (Token) {
+		pos - *message, *message
+	};
+	const char* end = *message + *length;
+	if (end > pos + 1) {
+		*message = pos + 1;
+		*length = *length - (token.length+1);
+	} else {
+		*length = 0;
+	}
 
-    return token;
+	return token;
 }
 
 Buffer zlib_compress(size_t size, const void* data) {
 	size_t compressed_size = compressBound(size);
 	uint8_t* compressed_data = malloc(compressed_size);
 	if (compressed_data == NULL) {
-	    fprintf(stderr, "error: could not allocate buffer\n");
-	    exit(1);
+		fprintf(stderr, "error: could not allocate buffer\n");
+		exit(1);
 	}
 
 	if (compress(compressed_data, &compressed_size, data, size) != Z_OK) {
@@ -1333,8 +1375,8 @@ Buffer zlib_uncompress(size_t size, const void* data) {
 
 	uint8_t* decompressed_data = malloc(capacity);
 	if (decompressed_data == NULL) {
-	    fprintf(stderr, "error: could not allocate buffer\n");
-	    exit(1);
+		fprintf(stderr, "error: could not allocate buffer\n");
+		exit(1);
 	}
 
 	while (true) {
