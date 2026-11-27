@@ -1,9 +1,11 @@
 #include <stdio.h>
+#include <ctype.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdbool.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <dirent.h>
 #include <assert.h>
 #include <stdlib.h>
 #include <time.h>
@@ -16,6 +18,7 @@
 #define DATABASE_DIRECTORY ".myvcs"
 #define MAIN_BRANCH_NAME   "main"
 #define OBJECT_PATH_LENGTH 64
+#define FAILURE_EXIT_CODE 128
 
 typedef struct {
 	const char* type;
@@ -81,6 +84,7 @@ typedef struct {
 // Commands
 static void myvcs_init(Args* args);
 static void myvcs_hash_objects(Args* args);
+static void myvcs_rev_parse(Args* args);
 static void myvcs_cat_file(Args* args);
 static void myvcs_add_file(Args* args);
 static void myvcs_ls_files(Args* args);
@@ -106,6 +110,8 @@ static char* myvcs_author_email(void);
 static char* myvcs_committer_name(void);
 static char* myvcs_committer_email(void);
 static bool myvcs_head_commit(char out[41], char** ref_path);
+static bool myvcs_resolve(const char* name, char out[41]);
+static bool myvcs_follow_ref(const char* ref_path, char out[41], int depth, char** final_ref);
 
 // Zlib helpers
 static Token token_parser_next(const char** message, size_t* length, char delim);
@@ -117,7 +123,7 @@ static uint8_t zeroes[64] = {0};
 int main(int argc, char** argv) {
 	if (argc < 2) {
 		fprintf(stderr, "error: no subcommand provided\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	Args args = (Args) {
@@ -129,6 +135,8 @@ int main(int argc, char** argv) {
 		myvcs_init(&args);
 	} else if (strcmp(subcommand, "hash-object") == 0) {
 		myvcs_hash_objects(&args);
+	} else if (strcmp(subcommand, "rev-parse") == 0) {
+	    myvcs_rev_parse(&args);
 	} else if (strcmp(subcommand, "cat-file") == 0) {
 		myvcs_cat_file(&args);
 	} else if (strcmp(subcommand, "add") == 0) {
@@ -143,7 +151,7 @@ int main(int argc, char** argv) {
 		myvcs_log(&args);
 	} else {
 		fprintf(stderr, "error: unknown subcommand %s\n", subcommand);
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	return 0;
@@ -154,12 +162,12 @@ void myvcs_init(Args* args) {
 
 	if (folder_exists(DATABASE_DIRECTORY)) {
 		fprintf(stderr, "error: repository already exists\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	if (mkdir(DATABASE_DIRECTORY, 0777) != 0 && errno != EEXIST) {
 		fprintf(stderr, "error: could not create " DATABASE_DIRECTORY "\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	mkdir(DATABASE_DIRECTORY "/objects", 0777);
@@ -169,7 +177,7 @@ void myvcs_init(Args* args) {
 	FILE *f = fopen(DATABASE_DIRECTORY "/HEAD", "w"); // current branch
 	if (f == NULL) {
 		fprintf(stderr, "error: could not open " DATABASE_DIRECTORY "/HEAD\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 	fprintf(f, "ref: refs/heads/" MAIN_BRANCH_NAME "\n");
 	fclose(f);
@@ -193,17 +201,17 @@ void myvcs_hash_objects(Args* args) {
 				type = args_next(args);
 				if (type == NULL) {
 					fprintf(stderr, "error: type not provided\n");
-					exit(1);
+					exit(FAILURE_EXIT_CODE);
 				}
 				if (!myvcs_object_check_type(type)) {
 					fprintf(stderr, "error: unknown type '%s' expected (blob | tree | commit | tag)\n", type);
-					exit(1);
+					exit(FAILURE_EXIT_CODE);
 				}
 			} else if (strcmp(arg, "-w") == 0) {
 				write = true;
 			} else {
 				fprintf(stderr, "error: unknown flag '%s'\n", arg);
-				exit(1);
+				exit(FAILURE_EXIT_CODE);
 			}
 			continue;
 		}
@@ -232,9 +240,56 @@ void myvcs_hash_objects(Args* args) {
 	free(file_paths);
 }
 
+void myvcs_rev_parse(Args* args) {
+    const char* arg;
+    bool verify = false;
+    ARRAY(const char*) revs = {0};
+
+    while ((arg = args_next(args)) != NULL) {
+        if (arg[0] == '-') {
+            if (strcmp(arg, "--verify") == 0) {
+                verify = true;
+            } else {
+                fprintf(stderr, "error: unknown flag '%s'\n", arg);
+                exit(FAILURE_EXIT_CODE);
+            }
+            continue;
+        }
+
+        array_append(&revs, arg);
+    }
+
+    if (verify && revs.length > 1) {
+        fprintf(stderr, "fatal: Needed a single revision\n");
+        exit(FAILURE_EXIT_CODE);
+    }
+
+    for (size_t i = 0; i < revs.length; ++i) {
+        const char* name = revs.data[i];
+        char hex[41];
+
+        if (myvcs_resolve(name, hex)) {
+            if (verify) {
+                char path[OBJECT_PATH_LENGTH];
+                snprintf(path, sizeof(path), DATABASE_DIRECTORY "/objects/%c%c/%s", hex[0], hex[1], hex+2);
+
+                if (!file_exists(path)) {
+                    fprintf(stderr, "fatal: Needed a single revision\n");
+                    exit(FAILURE_EXIT_CODE);
+                }
+            }
+
+            fprintf(stdout, "%s\n", hex);
+        } else {
+            fprintf(stderr, "fatal: ambiguous argument '%s': unknown revision or path not in the working tree.\n", name);
+            exit(FAILURE_EXIT_CODE);
+        }
+    }
+}
+
 void myvcs_cat_file(Args* args) {
 	const char* arg;
-	const char* hex = NULL;
+	const char* rev = NULL;
 	enum {CAT_OP_NONE, CAT_OP_PRINT, CAT_OP_TYPE, CAT_OP_SIZE} cat_op = 0;
 
 	// Argument parsing
@@ -242,7 +297,7 @@ void myvcs_cat_file(Args* args) {
 		if (arg[0] == '-') {
 			if (cat_op != CAT_OP_NONE) {
 				fprintf(stderr, "error: operation mode already defined\n");
-				exit(1);
+				exit(FAILURE_EXIT_CODE);
 			}
 			if (strcmp(arg, "-p") == 0) {
 				cat_op = CAT_OP_PRINT;
@@ -252,32 +307,33 @@ void myvcs_cat_file(Args* args) {
 				cat_op = CAT_OP_SIZE;
 			} else {
 				fprintf(stderr, "error: unknown flag '%s'\n", arg);
-				exit(1);
+				exit(FAILURE_EXIT_CODE);
 			}
 			continue;
 		}
 
-		if (hex == NULL) {
-			hex = arg;
+		if (rev == NULL) {
+			rev = arg;
 		} else {
 			fprintf(stderr, "error: too many arguments\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 	}
 
 	if (cat_op == CAT_OP_NONE) {
 		fprintf(stderr, "error: operation mode not defined\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
-	if (hex == NULL) {
+	if (rev == NULL) {
 		fprintf(stderr, "error: hash not provided\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
-	if (strlen(hex) != 40) {
-		fprintf(stderr, "error: hash should be exactly 40 characters\n");
-		exit(1);
+	char hex[41];
+	if (!myvcs_resolve(rev, hex)) {
+		fprintf(stderr, "fatal: Not a valid object name %s\n", rev);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	Object object = myvcs_object_load(hex);
@@ -312,14 +368,14 @@ void myvcs_add_file(Args* args) {
 	while ((arg = args_next(args)) != NULL) {
 		if (arg[0] == '-') {
 			fprintf(stderr, "error: unsupported flag '%s'\n", arg);
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 		file_paths[file_count++] = arg;
 	}
 
 	if (file_count == 0) {
 		fprintf(stderr, "error: no files provided\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	Index index = myvcs_index_read();
@@ -330,25 +386,25 @@ void myvcs_add_file(Args* args) {
 		char* normal_path = normalise_path(file_path);
 		if (normal_path == NULL) {
 			fprintf(stderr, "error: could not normalise path '%s'\n", file_path);
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		if (normal_path[0] == '/') {
 			fprintf(stderr, "error: absolute paths are not supported\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		size_t db_directory_len = sizeof(DATABASE_DIRECTORY)-1;
 		if (strncmp(normal_path, DATABASE_DIRECTORY, db_directory_len) == 0 &&
 		        (normal_path[db_directory_len] == '\0' || normal_path[db_directory_len] == '/')) {
 			fprintf(stderr, "error: cannot add files from '" DATABASE_DIRECTORY "'\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		// TODO: implement recursive adding of files from folder
 		if (folder_exists(normal_path)) {
 			fprintf(stderr, "error: adding folder is not supported\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		const Object object = myvcs_object_create_from_file("blob", normal_path);
@@ -366,7 +422,7 @@ void myvcs_add_file(Args* args) {
 		struct stat file_stat;
 		if (stat(normal_path, &file_stat) != 0) {
 			fprintf(stderr, "error: file '%s' does not exist\n", file_path);
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		entry.ctime_s = file_stat.st_ctimespec.tv_sec;
@@ -411,7 +467,7 @@ void myvcs_ls_files(Args* args) {
 				stage = true;
 			} else {
 				fprintf(stderr, "error: unsupported flag '%s'\n", arg);
-				exit(1);
+				exit(FAILURE_EXIT_CODE);
 			}
 		}
 	}
@@ -453,23 +509,23 @@ void myvcs_commit(Args* args) {
 				message = args_next(args);
 			} else {
 				fprintf(stderr, "error: unsupported flag '%s'\n", arg);
-				exit(1);
+				exit(FAILURE_EXIT_CODE);
 			}
 		} else {
 			fprintf(stderr, "error: unexpected argument '%s'\n", arg);
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 	}
 
 	if (message == NULL) {
 		fprintf(stderr, "error: commit requires a message\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	Index index = myvcs_index_read();
 	if (index.count == 0) {
 		fprintf(stderr, "error: nothing to commit\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	TreeNode* root = myvcs_tree_build(index, 0, index.count, 0);
@@ -489,25 +545,25 @@ void myvcs_commit(Args* args) {
 
 	if (ref == NULL) {
 		fprintf(stderr, "error: in DETACHED state checkout to a branch to commit\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	if (has_parent) {
 		Object parent_commit_object = myvcs_object_load(parent_hash);
 		if (strcmp(parent_commit_object.type, "commit") != 0) {
 			fprintf(stderr, "error: ref stored unknown object\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		uint8_t* space = memchr(parent_commit_object.data, ' ', parent_commit_object.size);
 		if (space == NULL) {
 			fprintf(stderr, "error: corrupted commit\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		if (parent_commit_object.data + parent_commit_object.size - space < 41) {
 			fprintf(stderr, "error: corrupted commit\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		char parent_tree_hex[41];
@@ -516,7 +572,7 @@ void myvcs_commit(Args* args) {
 
 		if (memcmp(parent_tree_hex, tree_hex, 40) == 0) {
 			fprintf(stderr, "error: nothing to commit\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		free(parent_commit_object.base);
@@ -527,7 +583,7 @@ void myvcs_commit(Args* args) {
 
 	if (author_name == NULL || author_email == NULL) {
 		fprintf(stderr, "error: env MYVCS_AUTHOR_NAME and MYVCS_AUTHOR_EMAIL are required for commit\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	const char* committer_name = myvcs_committer_name();
@@ -554,7 +610,7 @@ void myvcs_commit(Args* args) {
 	char* commit_object_data = malloc(commit_object_size+1);
 	if (commit_object_data == NULL) {
 		fprintf(stderr, "error: could not allocate memory for commit\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	snprintf(commit_object_data, commit_object_size, "commit %zu", n1);
@@ -581,7 +637,7 @@ void myvcs_commit(Args* args) {
 	FILE* f = fopen(ref, "wb");
 	if (f == NULL) {
 		fprintf(stderr, "error: could not open '%s' for writing\n", ref);
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 	fprintf(f, "%s\n", commit_hex);
 	fclose(f);
@@ -590,30 +646,46 @@ void myvcs_commit(Args* args) {
 }
 
 void myvcs_log(Args* args) {
-	(void)args;
+	const char* rev = args_next(args); // optional starting point, defaults to HEAD
+	if (rev != NULL && args_next(args) != NULL) {
+		fprintf(stderr, "error: too many arguments\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	// HEAD is always read, so it can be labelled wherever it shows up in the history
+	char head_hash[41];
+	char* ref = NULL;
+	const bool has_head = myvcs_head_commit(head_hash, &ref);
 
 	char commit_hash[41];
-	char* ref = NULL;
-
-	if (!myvcs_head_commit(commit_hash, &ref)) {
-		fprintf(stderr, "error: your current branch does not have any commits yet\n");
-		exit(0);
+	if (rev != NULL) {
+		if (!myvcs_resolve(rev, commit_hash)) {
+			fprintf(stderr, "fatal: bad revision '%s'\n", rev);
+			exit(FAILURE_EXIT_CODE);
+		}
+	} else {
+		if (!has_head) {
+			fprintf(stderr, "error: your current branch does not have any commits yet\n");
+			exit(0);
+		}
+		memcpy(commit_hash, head_hash, 41);
 	}
 
 	const char* branch_name = ref != NULL ? strrchr(ref, '/') + 1 : NULL;
-
-	bool head_commit = true;
 
 	while (true) {
 		bool hash_parent = false;
 		Object commit_object = myvcs_object_load(commit_hash);
 		if (strcmp(commit_object.type, "commit") != 0) {
-			fprintf(stderr, "error: broken commit hash\n");
-			exit(1);
+			fprintf(stderr, "error: object %s is a %s, not a commit\n", commit_hash, commit_object.type);
+			exit(FAILURE_EXIT_CODE);
 		}
 
-		if (head_commit && branch_name  && isatty(1)) {
+		const bool is_head = has_head && strcmp(commit_hash, head_hash) == 0;
+		if (is_head && branch_name && isatty(1)) {
 			fprintf(stdout, "commit %s (HEAD -> %s)\n", commit_hash, branch_name);
+		} else if (is_head && isatty(1)) {
+			fprintf(stdout, "commit %s (HEAD)\n", commit_hash); // detached HEAD
 		} else {
 			fprintf(stdout, "commit %s\n", commit_hash);
 		}
@@ -712,8 +784,6 @@ void myvcs_log(Args* args) {
 		free(commit_object.base);
 		if (!hash_parent) break;
 		fputc('\n', stdout);
-
-		head_commit = false;
 	}
 
 	free(ref);
@@ -721,7 +791,7 @@ void myvcs_log(Args* args) {
 
 corrupt:
 	fprintf(stderr, "error: incomplete / corrupted commit message\n");
-	exit(1);
+	exit(FAILURE_EXIT_CODE);
 }
 
 // Helpers
@@ -737,7 +807,7 @@ Object myvcs_object_load(const char hex[41]) {
 	uint8_t* header_end = memchr(uncompressed.data, '\0', uncompressed.size);
 	if (header_end == NULL) {
 		fprintf(stderr, "error: corrupted object\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 	size_t header_size = header_end - (uint8_t *)uncompressed.data;
 
@@ -748,13 +818,13 @@ Object myvcs_object_load(const char hex[41]) {
 	char* space = memchr(header, ' ', header_size);
 	if (space == NULL) {
 		fprintf(stderr, "error: corrupted header\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	size_t declared = strtoull(space + 1, NULL, 10);
 	if (declared != content_len) {
 		fprintf(stderr, "error: corrupt object (size mismatch)\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	char* type = strndup(header, space - header);
@@ -767,13 +837,13 @@ Object myvcs_object_create_from_file(const char* type, const char* file_path) {
 	struct stat file_stat;
 	if (stat(file_path, &file_stat) != 0) {
 		fprintf(stderr, "error: file '%s' does not exist\n", file_path);
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	FILE *f = fopen(file_path, "rb");
 	if (f == NULL) {
 		fprintf(stderr, "error: could not open '%s' for reading\n", file_path);
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	size_t content_size = file_stat.st_size;
@@ -786,7 +856,7 @@ Object myvcs_object_create_from_file(const char* type, const char* file_path) {
 	snprintf((char*)object_data, header_size, "%s %zu", type, content_size);
 	if (fread(object_data + header_size, 1, content_size, f) != content_size) {
 		fprintf(stderr, "error: could not read entire file '%s'\n", file_path);
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	return (Object) {
@@ -797,12 +867,12 @@ Object myvcs_object_create_from_file(const char* type, const char* file_path) {
 void myvcs_object_write(const char hex[41], Object object) {
 	if (!folder_exists(DATABASE_DIRECTORY)) {
 		fprintf(stderr, "error: not a repository\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	if (!folder_exists(DATABASE_DIRECTORY "/objects")) {
 		fprintf(stderr, "error: corrupted repository\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	char path[OBJECT_PATH_LENGTH];
@@ -817,7 +887,7 @@ void myvcs_object_write(const char hex[41], Object object) {
 		FILE *f = fopen(path, "wb");
 		if (f == NULL) {
 			fprintf(stderr, "error: could not open %s\n", path);
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 		fwrite(compressed.data, compressed.size, 1, f);
 		fclose(f);
@@ -845,7 +915,7 @@ Index myvcs_index_read(void) {
 	FILE* f = fopen(DATABASE_DIRECTORY "/index", "rb");
 	if (f == NULL) {
 		fprintf(stderr, "error: could not open " DATABASE_DIRECTORY "/index\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	char signature[4];
@@ -853,7 +923,7 @@ Index myvcs_index_read(void) {
 
 	if (strncmp(signature, "DIRC", 4) != 0) {
 		fprintf(stderr, "error: corrupted index\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	Index index = {0};
@@ -864,7 +934,7 @@ Index myvcs_index_read(void) {
 
 	if (index.version != 2) {
 		fprintf(stderr, "error: unsupported index version\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	uint32_t count;
@@ -918,7 +988,7 @@ Index myvcs_index_read(void) {
 		size_t path_length = index.entries[i].flags & 0x0FFF;
 		if (path_length == 0xFFF) {
 			fprintf(stderr, "error: path length is too large\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		char* file_path = malloc(path_length+1);
@@ -978,7 +1048,7 @@ void myvcs_index_write(Index index) {
 	FILE* f = fopen(DATABASE_DIRECTORY "/index.lock", "wb");
 	if (f == NULL) {
 		fprintf(stderr, "error: could not open " DATABASE_DIRECTORY "/index.lock\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	size_t offset = 0;
@@ -1044,7 +1114,7 @@ void myvcs_index_write(Index index) {
 		size_t path_length = strlen(entry.path);
 		if (path_length >= 0xFFF) {
 			fprintf(stderr, "error: path too long\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		uint16_t flags = htons((entry.flags & 0xF000) | path_length);
@@ -1072,12 +1142,12 @@ void myvcs_index_write(Index index) {
 
 	if (fwrite(write_buffer, 1, offset, f) != offset || fclose(f) != 0) {
 		fprintf(stderr, "error: failed writing index\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	if (rename(DATABASE_DIRECTORY "/index.lock", DATABASE_DIRECTORY "/index") != 0) {
 		fprintf(stderr, "error: could not update index\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	free(write_buffer);
@@ -1165,14 +1235,14 @@ TreeNode* myvcs_tree_build(Index index, size_t start, size_t end, size_t prefix_
 	uint8_t* object_data = malloc(object_size);
 	if (object_data == NULL) {
 		fprintf(stderr, "error: could not allocate buffer\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	snprintf((char*)object_data, object_size,  "tree %zu", tree_size);
 
 	size_t offset = header_size + 1;
 	for (size_t i = 0; i < root->children.length; i++) {
-		const TreeNode* node = root->children.items[i];
+		const TreeNode* node = root->children.data[i];
 		size_t n = snprintf((char*)object_data + offset, object_size - offset, "%o %.*s", node->mode, (int)node->name_length, node->name);
 		offset += n+1;
 		memcpy(object_data + offset, node->hash, 20);
@@ -1197,7 +1267,7 @@ void myvcs_tree_write(TreeNode* root) {
 	myvcs_object_write(hex, root->object);
 
 	for (size_t i = 0; i < root->children.length; i++) {
-		TreeNode* node = root->children.items[i];
+		TreeNode* node = root->children.data[i];
 		if (node->mode == FILE_MODE_DIRECTORY) myvcs_tree_write(node);
 	}
 }
@@ -1210,7 +1280,7 @@ void myvcs_tree_print(Object object, FILE* f) {
 		const char* space = memchr(object.data + offset, ' ', object.size - offset);
 		if (space == NULL) {
 			fprintf(stderr, "error: corrupted object\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 		const uint32_t mode = strtoul((char*)object.data + offset, NULL, 8);
 
@@ -1219,7 +1289,7 @@ void myvcs_tree_print(Object object, FILE* f) {
 		const char* nul = memchr(name, '\0', end - (uint8_t*)name);
 		if (nul == NULL || (size_t)(end - ((uint8_t*)nul + 1)) < 20) {
 			fprintf(stderr, "error: corrupted object\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		const uint8_t* hash = (uint8_t*)nul + 1;
@@ -1270,49 +1340,192 @@ char* myvcs_committer_email(void) {
 bool myvcs_head_commit(char out[41], char** ref_path) {
 	if (ref_path != NULL) *ref_path = NULL;
 
-	Buffer head_file = buffer_from_file(DATABASE_DIRECTORY "/HEAD");
-	bool found = true;
-
-	if (head_file.size > 6 && memcmp(head_file.data, "ref: ", 5) == 0) {
-		const size_t db_dir_len = strlen(DATABASE_DIRECTORY);
-		const size_t ref_len = db_dir_len + 1 + head_file.size - 6;
-		char* ref = malloc(ref_len + 1);
-		if (ref == NULL) {
-			fprintf(stderr, "error: out of memory\n");
-			exit(1);
-		}
-
-		memcpy(ref, DATABASE_DIRECTORY, db_dir_len);
-		ref[db_dir_len] = '/';
-		memcpy(ref + db_dir_len + 1, (char*)head_file.data + 5, head_file.size - 6);
-		ref[ref_len] = '\0';
-
-		if (file_exists(ref)) {
-			Buffer ref_file = buffer_from_file(ref);
-			if (ref_file.size != 41) {
-				fprintf(stderr, "error: corrupted ref\n");
-				exit(1);
-			}
-			memcpy(out, ref_file.data, 40);
-			out[40] = '\0';
-			free(ref_file.data);
-		} else {
-			found = false; // unborn branch
-		}
-
-		if (ref_path != NULL) *ref_path = ref;
-		else free(ref);
-	} else {
-		if (head_file.size != 41) {
-			fprintf(stderr, "error: corrupted head\n");
-			exit(1);
-		}
-		memcpy(out, head_file.data, 40);
-		out[40] = '\0';
+	if (!file_exists(DATABASE_DIRECTORY "/HEAD")) {
+		fprintf(stderr, "fatal: not a myvcs repository (missing " DATABASE_DIRECTORY "/HEAD)\n");
+		exit(FAILURE_EXIT_CODE);
 	}
 
-	free(head_file.data);
+	char* final_ref = NULL;
+	const bool found = myvcs_follow_ref(DATABASE_DIRECTORY "/HEAD", out, 0, &final_ref);
+
+	// Not found but the file exists: the ref is corrupt, not unborn
+	if (!found && final_ref != NULL && file_exists(final_ref)) {
+		fprintf(stderr, "error: corrupted ref '%s'\n", final_ref);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	// Detached HEAD: HEAD itself holds the hash, so there is no branch to report
+	if (final_ref != NULL && strcmp(final_ref, DATABASE_DIRECTORY "/HEAD") == 0) {
+		free(final_ref);
+		final_ref = NULL;
+	}
+
+	if (ref_path != NULL) *ref_path = final_ref;
+	else free(final_ref);
+
 	return found;
+}
+
+// This doesn't verify if the object pointed to by the hash are valid
+bool myvcs_resolve(const char* name, char out[41]) {
+    const size_t name_len = strlen(name);
+
+    // Exact hash
+    if (name_len == 40) {
+        bool valid_hash = true;
+        for (int i = 0; i < 40; i++) {
+            if (!isxdigit(name[i])) valid_hash = false;
+        }
+
+        if (valid_hash) {
+            strncpy(out, name, 40);
+            out[40] = '\0';
+            return true;
+        }
+    }
+
+    // Reject absolute paths and ".." so names can't escape the database directory
+    if (name[0] == '\0' || name[0] == '/' || strstr(name, "..") != NULL) return false;
+
+    char ref_path[1024]; // This should be big enough
+
+    // .myvcs/<name> case
+    snprintf(ref_path, sizeof(ref_path), "%s/%s", DATABASE_DIRECTORY, name);
+    if (file_exists(ref_path)) {
+        return myvcs_follow_ref(ref_path, out, 0, NULL);
+    }
+
+    // .myvcs/refs/tags/<name>
+    snprintf(ref_path, sizeof(ref_path), "%s/refs/tags/%s", DATABASE_DIRECTORY, name);
+    if (file_exists(ref_path)) {
+        return myvcs_follow_ref(ref_path, out, 0, NULL);
+    }
+
+    // .myvcs/refs/heads/<name>
+    snprintf(ref_path, sizeof(ref_path), "%s/refs/heads/%s", DATABASE_DIRECTORY, name);
+    if (file_exists(ref_path)) {
+        return myvcs_follow_ref(ref_path, out, 0, NULL);
+    }
+
+    // .myvcs/refs/remotes/<name>
+    snprintf(ref_path, sizeof(ref_path), "%s/refs/remotes/%s", DATABASE_DIRECTORY, name);
+    if (file_exists(ref_path)) {
+        return myvcs_follow_ref(ref_path, out, 0, NULL);
+    }
+
+    // .myvcs/refs/remotes/<name>/HEAD
+    snprintf(ref_path, sizeof(ref_path), "%s/refs/remotes/%s/HEAD", DATABASE_DIRECTORY, name);
+    if (file_exists(ref_path)) {
+        return myvcs_follow_ref(ref_path, out, 0, NULL);
+    }
+
+    if (name_len >= 4 && isxdigit(name[0]) && isxdigit(name[1])) {
+        snprintf(ref_path, sizeof(ref_path), DATABASE_DIRECTORY "/objects/%c%c", name[0], name[1]);
+
+        DIR* dir = opendir(ref_path);
+        if (dir == NULL) return false;
+
+        const char* prefix = name+2;
+        size_t prefix_len = name_len-2;
+
+        int matched = 0;
+        char matched_name[38];
+        struct dirent* entry;
+
+        while ((entry = readdir(dir)) != NULL) {
+            if (strlen(entry->d_name) == 38) {
+                if (memcmp(entry->d_name, prefix, prefix_len) == 0) {
+                    if (!matched) {
+                        memcpy(matched_name, entry->d_name, 38);
+                        matched = true;
+                    } else {
+                        fprintf(stderr, "fatal: short object ID is ambiguous\n");
+                        exit(FAILURE_EXIT_CODE);
+                    }
+                }
+            }
+        }
+
+        if (matched) {
+            closedir(dir);
+            out[0] = name[0];
+            out[1] = name[1];
+            memcpy(out+2, matched_name, 38);
+            out[40] = '\0';
+            return true;
+        }
+
+        closedir(dir);
+    }
+
+    return false;
+}
+
+// final_ref (optional, caller initialises *final_ref to NULL and frees it):
+// receives the path of the last ref in the chain, i.e. the file that holds
+// the hash, or would hold it for an unborn branch.
+bool myvcs_follow_ref(const char* ref_path, char out[41], int depth, char** final_ref) {
+    if (depth > 5) {
+        fprintf(stderr, "fatal: symbolic ref loop\n");
+        exit(FAILURE_EXIT_CODE);
+    }
+
+    if (final_ref != NULL) {
+        free(*final_ref);
+        *final_ref = strdup(ref_path);
+        if (*final_ref == NULL) {
+            fprintf(stderr, "error: out of memory\n");
+            exit(FAILURE_EXIT_CODE);
+        }
+    }
+
+    if (!file_exists(ref_path) || folder_exists(ref_path)) {
+        return false;
+    }
+
+    Buffer ref_file = buffer_from_file(ref_path);
+    if (ref_file.size == 41) {
+        bool valid_hash = true;
+        for (int i = 0; i < 40; i++) {
+            if (!isxdigit(((char*)ref_file.data)[i])) valid_hash = false;
+        }
+
+        if (valid_hash) {
+            memcpy(out, ref_file.data, 40);
+            out[40] = '\0';
+            free(ref_file.data);
+            return true;
+        }
+    }
+
+    if (ref_file.size > 5 && memcmp(ref_file.data, "ref: ", 5) == 0) {
+        const char* target = (const char*)ref_file.data + 5;
+        int target_len = (int)(ref_file.size - 5);
+        if (target_len > 0 && target[target_len - 1] == '\n') target_len--; // trailing newline is optional
+
+        int n = snprintf(NULL, 0, "%s/%.*s", DATABASE_DIRECTORY, target_len, target);
+        char* next_ref = malloc(n + 1);
+        if (next_ref == NULL) {
+            fprintf(stderr, "error: out of memory\n");
+            exit(FAILURE_EXIT_CODE);
+        }
+        snprintf(next_ref, n + 1, "%s/%.*s", DATABASE_DIRECTORY, target_len, target);
+        free(ref_file.data);
+
+        // Reject absolute paths and ".." in the target (only the part after ".myvcs/")
+        const char* target_name = next_ref + strlen(DATABASE_DIRECTORY) + 1;
+        if (target_name[0] == '\0' || target_name[0] == '/' || strstr(target_name, "..") != NULL) {
+            free(next_ref);
+            return false;
+        }
+
+        bool ok = myvcs_follow_ref(next_ref, out, depth + 1, final_ref);
+        free(next_ref);
+        return ok;
+    }
+
+    free(ref_file.data); // neither a hash nor a "ref:" line
+    return false;
 }
 
 // Generic helpers
@@ -1349,12 +1562,12 @@ Buffer zlib_compress(size_t size, const void* data) {
 	uint8_t* compressed_data = malloc(compressed_size);
 	if (compressed_data == NULL) {
 		fprintf(stderr, "error: could not allocate buffer\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	if (compress(compressed_data, &compressed_size, data, size) != Z_OK) {
 		fprintf(stderr, "error: compression failed\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	return (Buffer) {
@@ -1368,7 +1581,7 @@ Buffer zlib_uncompress(size_t size, const void* data) {
 	uint8_t* decompressed_data = malloc(capacity);
 	if (decompressed_data == NULL) {
 		fprintf(stderr, "error: could not allocate buffer\n");
-		exit(1);
+		exit(FAILURE_EXIT_CODE);
 	}
 
 	while (true) {
@@ -1384,7 +1597,7 @@ Buffer zlib_uncompress(size_t size, const void* data) {
 		// corrupt data or out of memory
 		if (rc != Z_BUF_ERROR) {
 			fprintf(stderr, "error: decompression failed\n");
-			exit(1);
+			exit(FAILURE_EXIT_CODE);
 		}
 
 		// too small: grow and retry

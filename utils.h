@@ -13,7 +13,7 @@
   struct {                                                                     \
     size_t length;                                                             \
     size_t capacity;                                                           \
-    T *items;                                                                  \
+    T *data;                                                                  \
   }
 
 #define array_append(array, item)                                              \
@@ -22,11 +22,11 @@
       (array)->capacity =                                                      \
           ((array)->capacity == 0) ? ARRAY_INIT_CAP : (array)->capacity * 1.5; \
       void* ptr = realloc(                                                     \
-          (array)->items, (array)->capacity * sizeof(*(array)->items));        \
+          (array)->data, (array)->capacity * sizeof(*(array)->data));        \
       assert(ptr != NULL);                                                     \
-      (array)->items = ptr;                                                    \
+      (array)->data = ptr;                                                    \
     }                                                                          \
-    (array)->items[(array)->length++] = (item);                                \
+    (array)->data[(array)->length++] = (item);                                \
   } while (0)
 
 #define array_appends(array, items, item_count)                               \
@@ -38,9 +38,10 @@
     do { \
         (array)->length = 0; \
         (array)->capacity = 0; \
-        (array)->items = NULL; \
+        (array)->data = NULL; \
    } while (0)
-#define array_free(array) free((array)->items)
+
+#define array_free(array) free((array)->data)
 
 typedef struct {
 	size_t size;

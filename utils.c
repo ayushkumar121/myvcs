@@ -57,7 +57,7 @@ const char* args_next(Args* args) {
 
 bool file_exists(const char* path) {
 	struct stat file_stat;
-	return stat(path, &file_stat) == 0;
+	return stat(path, &file_stat) == 0 && S_ISREG(file_stat.st_mode);
 }
 
 bool folder_exists(const char* path) {
