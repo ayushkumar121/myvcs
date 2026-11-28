@@ -151,3 +151,30 @@ char* normalise_path(const char* path) {
 	free(crumbs);
 	return normalised;
 }
+
+Token chop_by_delim(const char** data, size_t* length, char delim) {
+	assert(data != NULL);
+	assert(length != NULL);
+
+	const char* pos = memchr(*data, delim, *length);
+	if (pos == NULL) {
+		const Token token = (Token) {
+			*length, *data
+		};
+		*length = 0;
+		return token;
+	}
+
+	const Token token = (Token) {
+		pos - *data, *data
+	};
+	const char* end = *data + *length;
+	if (end > pos + 1) {
+		*data = pos + 1;
+		*length = *length - (token.length+1);
+	} else {
+		*length = 0;
+	}
+
+	return token;
+}

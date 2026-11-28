@@ -75,9 +75,28 @@ struct TreeNode {
 };
 
 typedef struct {
-	size_t length;
-	const char* data;
-} Token;
+	char hex[41];
+} Hex;
+
+typedef struct {
+	const char* name;
+	size_t name_length;
+	const char* email;
+	size_t email_length;
+	time_t timestamp;
+	long tz_offset; // seconds east of UTC
+	char tz[6];
+} CommitSignature;
+
+// name, email and message point into the Object, which must outlive this
+typedef struct {
+	char tree[41];
+	ARRAY(Hex) parents;
+	CommitSignature author;
+	CommitSignature committer;
+	const char* message;
+	size_t message_length;
+} CommitInfo;
 
 #define EMPTY_INDEX ((Index){.version = 2})
 
@@ -112,9 +131,12 @@ static char* myvcs_committer_email(void);
 static bool myvcs_head_commit(char out[41], char** ref_path);
 static bool myvcs_resolve(const char* name, char out[41]);
 static bool myvcs_follow_ref(const char* ref_path, char out[41], int depth, char** final_ref);
+static bool myvcs_commit_parse(Object object, CommitInfo* info);
+static void myvcs_commit_info_free(CommitInfo* info);
+static bool commit_parse_signature(const char* line, size_t length, CommitSignature* sig);
+static bool hex_hash_valid(const char* s, size_t length);
 
 // Zlib helpers
-static Token token_parser_next(const char** message, size_t* length, char delim);
 static Buffer zlib_compress(size_t size, const void* data);
 static Buffer zlib_uncompress(size_t size, const void* data);
 
@@ -555,26 +577,18 @@ void myvcs_commit(Args* args) {
 			exit(FAILURE_EXIT_CODE);
 		}
 
-		uint8_t* space = memchr(parent_commit_object.data, ' ', parent_commit_object.size);
-		if (space == NULL) {
-			fprintf(stderr, "error: corrupted commit\n");
+		CommitInfo parent_commit;
+		if (!myvcs_commit_parse(parent_commit_object, &parent_commit)) {
+			fprintf(stderr, "error: corrupted commit %s\n", parent_hash);
 			exit(FAILURE_EXIT_CODE);
 		}
 
-		if (parent_commit_object.data + parent_commit_object.size - space < 41) {
-			fprintf(stderr, "error: corrupted commit\n");
-			exit(FAILURE_EXIT_CODE);
-		}
-
-		char parent_tree_hex[41];
-		memcpy(parent_tree_hex, space+1, 40);
-		parent_tree_hex[40] = '\0';
-
-		if (memcmp(parent_tree_hex, tree_hex, 40) == 0) {
+		if (strcmp(parent_commit.tree, tree_hex) == 0) {
 			fprintf(stderr, "error: nothing to commit\n");
 			exit(FAILURE_EXIT_CODE);
 		}
 
+		myvcs_commit_info_free(&parent_commit);
 		free(parent_commit_object.base);
 	}
 
@@ -674,10 +688,15 @@ void myvcs_log(Args* args) {
 	const char* branch_name = ref != NULL ? strrchr(ref, '/') + 1 : NULL;
 
 	while (true) {
-		bool hash_parent = false;
 		Object commit_object = myvcs_object_load(commit_hash);
 		if (strcmp(commit_object.type, "commit") != 0) {
 			fprintf(stderr, "error: object %s is a %s, not a commit\n", commit_hash, commit_object.type);
+			exit(FAILURE_EXIT_CODE);
+		}
+
+		CommitInfo commit;
+		if (!myvcs_commit_parse(commit_object, &commit)) {
+			fprintf(stderr, "error: incomplete / corrupted commit %s\n", commit_hash);
 			exit(FAILURE_EXIT_CODE);
 		}
 
@@ -690,108 +709,38 @@ void myvcs_log(Args* args) {
 			fprintf(stdout, "commit %s\n", commit_hash);
 		}
 
-		Token token;
-		const char* commit_message = (const char*)commit_object.data;
-		size_t commit_message_size = commit_object.size;
+		fprintf(stdout, "Author: %.*s <%.*s>\n",
+		        (int)commit.author.name_length, commit.author.name,
+		        (int)commit.author.email_length, commit.author.email);
 
-		// consume "tree" <tree_hash>\n
-		if (token_parser_next(&commit_message, &commit_message_size, '\n').length == 0) goto corrupt;
-
-		// next line
-		token = token_parser_next(&commit_message, &commit_message_size, '\n');
-		if (token.length == 0) goto corrupt;
-
-		const char* author_line;
-		size_t author_line_length;
-
-		if (memcmp(token.data, "parent", 6) == 0) {
-			hash_parent = true;
-
-			const char* space = memchr(token.data, ' ', token.length);
-			if (space == NULL)  goto corrupt;
-
-			memcpy(commit_hash, space+1, 40); // We have parent for next iteration
-
-			token = token_parser_next(&commit_message, &commit_message_size, '\n');
-			author_line = token.data;
-			author_line_length = token.length;
-		} else {
-			author_line = token.data;
-			author_line_length = token.length;
-		}
-
-		if (token_parser_next(&author_line, &author_line_length, ' ').length == 0) goto corrupt;
-
-		token = token_parser_next(&author_line, &author_line_length, '<');
-		if (token.length == 0) goto corrupt;
-
-		const char* author_name = token.data;
-		size_t author_name_length = token.length;
-
-		token = token_parser_next(&author_line, &author_line_length, '>');
-		if (token.length == 0) goto corrupt;
-
-		const char* author_email = token.data;
-		size_t author_email_length = token.length;
-
-		fprintf(stdout, "Author: %.*s<%.*s>\n", (int)author_name_length, author_name, (int)author_email_length, author_email);
-
-		// skipping space
-		token_parser_next(&author_line, &author_line_length, ' ');
-
-		token = token_parser_next(&author_line, &author_line_length, ' ');
-		if (token.length == 0) goto corrupt;
-
-		const char* timestamp = token.data;
-		time_t commit_timestamp = strtoll(timestamp, NULL, 10);
-
-		token = token_parser_next(&author_line, &author_line_length, '\n');
-		if (token.length == 0) goto corrupt;
-
-		const char* tz = token.data;
-		size_t tz_length = token.length;
-
-		if (tz_length != 5 || (tz[0] != '+' && tz[0] != '-')) goto corrupt;
-		for (int i = 1; i < 5; i++) if (tz[i] < '0' || tz[i] > '9') goto corrupt;
-
-		int hh = (tz[1] - '0') * 10 + (tz[2] - '0');
-		int mm = (tz[3] - '0') * 10 + (tz[4] - '0');
-		long offset = (long)hh * 3600 + (long)mm * 60;
-		if (tz[0] == '-') offset = -offset;
-
-		time_t local = commit_timestamp + offset;
+		time_t local = commit.author.timestamp + commit.author.tz_offset;
 		struct tm tm;
-		if (gmtime_r(&local, &tm) == NULL) goto corrupt;
+		char date[64];
+		if (gmtime_r(&local, &tm) == NULL || strftime(date, sizeof(date), "%a %b %d %H:%M:%S %Y", &tm) == 0) {
+			fprintf(stderr, "error: invalid date in commit %s\n", commit_hash);
+			exit(FAILURE_EXIT_CODE);
+		}
+		fprintf(stdout, "Date:   %s %s\n", date, commit.author.tz);
 
-		char timestamp_formatted[64];
-		if (strftime(timestamp_formatted, sizeof(timestamp_formatted), "%a %b %d %H:%M:%S %Y", &tm) == 0) goto corrupt;
-
-		fprintf(stdout, "Date:   %s %.*s\n", timestamp_formatted, (int)tz_length, tz);
-
-		// skipping commiter line
-		if (token_parser_next(&commit_message, &commit_message_size, '\n').length == 0) goto corrupt;
-
-		// skipping empty line
-		token_parser_next(&commit_message, &commit_message_size, '\n');
-
-		// Rest of the message (excluding new line)
 		fputc('\n', stdout);
-		while (commit_message_size > 0) {
-			token = token_parser_next(&commit_message, &commit_message_size, '\n');
-			fprintf(stdout, "    %.*s\n", (int)token.length, token.data);
+		const char* message = commit.message;
+		size_t message_length = commit.message_length;
+		while (message_length > 0) {
+			Token line = chop_by_delim(&message, &message_length, '\n');
+			fprintf(stdout, "    %.*s\n", (int)line.length, line.data);
 		}
 
+		const bool has_parent = commit.parents.length > 0;
+		if (has_parent) memcpy(commit_hash, commit.parents.data[0].hex, 41);
+
+		myvcs_commit_info_free(&commit);
 		free(commit_object.base);
-		if (!hash_parent) break;
+
+		if (!has_parent) break;
 		fputc('\n', stdout);
 	}
 
 	free(ref);
-	return;
-
-corrupt:
-	fprintf(stderr, "error: incomplete / corrupted commit message\n");
-	exit(FAILURE_EXIT_CODE);
 }
 
 // Helpers
@@ -1526,34 +1475,117 @@ bool myvcs_follow_ref(const char* ref_path, char out[41], int depth, char** fina
     return false;
 }
 
-// Generic helpers
+bool myvcs_commit_parse(Object object, CommitInfo* info) {
+	memset(info, 0, sizeof(*info));
+	if (strcmp(object.type, "commit") != 0) return false;
 
-Token token_parser_next(const char** message, size_t* length, char delim) {
-	assert(message != NULL);
-	assert(length != NULL);
+	const char* cursor = (const char*)object.data;
+	size_t remaining = object.size;
+	bool has_tree = false, has_author = false, has_committer = false;
 
-	const char* pos = memchr(*message, delim, *length);
-	if (pos == NULL) {
-		const Token token = (Token) {
-			*length, *message
-		};
-		*length = 0;
-		return token;
+	while (remaining > 0) {
+		Token line = chop_by_delim(&cursor, &remaining, '\n');
+		if (line.length == 0) break; // end of headers
+		if (line.data[0] == ' ') continue; // multi-line header continuation
+
+		const char* space = memchr(line.data, ' ', line.length);
+		if (space == NULL) goto corrupt;
+
+		const size_t key_length = space - line.data;
+		const char* value = space + 1;
+		const size_t value_length = line.length - key_length - 1;
+
+		if (key_length == 4 && memcmp(line.data, "tree", 4) == 0) {
+			if (has_tree || !hex_hash_valid(value, value_length)) goto corrupt;
+			memcpy(info->tree, value, 40);
+			info->tree[40] = '\0';
+			has_tree = true;
+		} else if (key_length == 6 && memcmp(line.data, "parent", 6) == 0) {
+			if (!hex_hash_valid(value, value_length)) goto corrupt;
+			Hex parent;
+			memcpy(parent.hex, value, 40);
+			parent.hex[40] = '\0';
+			array_append(&info->parents, parent);
+		} else if (key_length == 6 && memcmp(line.data, "author", 6) == 0) {
+			if (has_author || !commit_parse_signature(value, value_length, &info->author)) goto corrupt;
+			has_author = true;
+		} else if (key_length == 9 && memcmp(line.data, "committer", 9) == 0) {
+			if (has_committer || !commit_parse_signature(value, value_length, &info->committer)) goto corrupt;
+			has_committer = true;
+		}
 	}
 
-	const Token token = (Token) {
-		pos - *message, *message
-	};
-	const char* end = *message + *length;
-	if (end > pos + 1) {
-		*message = pos + 1;
-		*length = *length - (token.length+1);
-	} else {
-		*length = 0;
-	}
+	if (!has_tree || !has_author || !has_committer) goto corrupt;
 
-	return token;
+	info->message = cursor;
+	info->message_length = remaining;
+	return true;
+
+corrupt:
+	myvcs_commit_info_free(info);
+	return false;
 }
+
+void myvcs_commit_info_free(CommitInfo* info) {
+	array_free(&info->parents);
+	array_reset(&info->parents);
+}
+
+// "<name> <<email>> <timestamp> <tz>"
+bool commit_parse_signature(const char* line, size_t length, CommitSignature* sig) {
+	const char* end = line + length;
+
+	const char* lt = memchr(line, '<', length);
+	if (lt == NULL) return false;
+	const char* gt = memchr(lt, '>', end - lt);
+	if (gt == NULL) return false;
+
+	size_t name_length = lt - line;
+	while (name_length > 0 && line[name_length - 1] == ' ') name_length--;
+
+	sig->name = line;
+	sig->name_length = name_length;
+	sig->email = lt + 1;
+	sig->email_length = gt - lt - 1;
+
+	const char* p = gt + 1;
+	if (p >= end || *p != ' ') return false;
+	p++;
+
+	if (p >= end || !isdigit((unsigned char)*p)) return false;
+	long long timestamp = 0;
+	while (p < end && isdigit((unsigned char)*p)) {
+		timestamp = timestamp * 10 + (*p - '0');
+		p++;
+	}
+	sig->timestamp = (time_t)timestamp;
+
+	if (end - p != 6 || p[0] != ' ') return false;
+	const char* tz = p + 1;
+	if (tz[0] != '+' && tz[0] != '-') return false;
+	for (int i = 1; i < 5; i++) {
+		if (!isdigit((unsigned char)tz[i])) return false;
+	}
+
+	const int hh = (tz[1] - '0') * 10 + (tz[2] - '0');
+	const int mm = (tz[3] - '0') * 10 + (tz[4] - '0');
+	sig->tz_offset = (long)hh * 3600 + (long)mm * 60;
+	if (tz[0] == '-') sig->tz_offset = -sig->tz_offset;
+
+	memcpy(sig->tz, tz, 5);
+	sig->tz[5] = '\0';
+	return true;
+}
+
+bool hex_hash_valid(const char* s, size_t length) {
+	if (length != 40) return false;
+	for (size_t i = 0; i < 40; i++) {
+		if (!isxdigit((unsigned char)s[i])) return false;
+	}
+	return true;
+}
+
+// Generic helpers
 
 Buffer zlib_compress(size_t size, const void* data) {
 	size_t compressed_size = compressBound(size);

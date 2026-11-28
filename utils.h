@@ -59,6 +59,14 @@ typedef struct {
 
 const char* args_next(Args* args);
 
+typedef struct {
+	size_t length;
+	const char* data;
+} Token;
+
+// Returns the text before delim and advances *data / *length past it
+Token chop_by_delim(const char** data, size_t* length, char delim);
+
 bool file_exists(const char* path);
 bool folder_exists(const char* path);
 
