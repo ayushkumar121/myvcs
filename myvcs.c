@@ -1462,8 +1462,6 @@ bool myvcs_resolve(const char* name, char out[41]) {
 }
 
 // final_ref (optional, caller initialises *final_ref to NULL and frees it):
-// receives the path of the last ref in the chain, i.e. the file that holds
-// the hash, or would hold it for an unborn branch.
 bool myvcs_follow_ref(const char* ref_path, char out[41], int depth, char** final_ref) {
     if (depth > 5) {
         fprintf(stderr, "fatal: symbolic ref loop\n");
