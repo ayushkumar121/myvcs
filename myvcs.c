@@ -6,6 +6,8 @@
 #include <stdbool.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <strings.h>
 #include <dirent.h>
 #include <assert.h>
 #include <stdlib.h>
@@ -126,6 +128,7 @@ static void myvcs_hash_objects(Args* args);
 static void myvcs_rev_parse(Args* args);
 static void myvcs_cat_file(Args* args);
 static void myvcs_add(Args* args);
+static void myvcs_rm(Args* args);
 static void myvcs_ls_files(Args* args);
 static void myvcs_write_tree(Args* args);
 static void myvcs_commit(Args* args);
@@ -143,6 +146,7 @@ static const char* myvcs_database_directory(void);
 static void myvcs_database_path(char out[DATABASE_PATH_LENGTH], const char* format, ...) __attribute__((format(printf, 2, 3)));
 static bool myvcs_is_database_directory(const char* path);
 static bool myvcs_path_in_database(const char* path);
+static char* myvcs_path_clean(const char* path);
 static Object myvcs_object_load(const char hex[41]);
 static Object myvcs_object_create_from_file(const char* type, const char* file_path);
 static void myvcs_object_write(const char hex[41], Object object);
@@ -154,6 +158,7 @@ static void myvcs_ref_delete(const char* ref_path);
 static Index myvcs_index_read(void);
 static void myvcs_index_add(Index* index, IndexEntry entry);
 static void myvcs_index_add_file(Index* index, const char* path);
+static IndexEntry myvcs_index_entry_create(const char* path, const struct stat* file_stat, const uint8_t hash[20]);
 static void myvcs_index_add_folder(Index* index, const char* folder);
 static void myvcs_index_remove_range(Index* index, size_t start, size_t count);
 static size_t myvcs_index_remove_missing(Index* index, const char* path);
@@ -162,17 +167,25 @@ static void myvcs_index_write(Index index);
 static size_t myvcs_index_lower_bound(const Index* index, const char* path);
 static char myvcs_worktree_compare(const IndexEntry* entry, const struct stat* index_stat);
 static void myvcs_untracked_collect(const Index* index, const char* dir, StringList* paths);
+static void myvcs_worktree_remove(const char* path);
+static bool myvcs_worktree_path_valid(const char* path);
+static bool myvcs_worktree_can_write(const Index* index, const bool* removed, const char* path);
+static void myvcs_worktree_write(const TreeEntry* entry);
+static void myvcs_checkout_commit(const char hex[41]);
 static uint32_t mode_from_state(mode_t mode);
 static TreeNode* myvcs_tree_build(Index index, size_t start, size_t end, size_t prefix_len);
 static void myvcs_tree_write(TreeNode* root);
 static void myvcs_tree_print(Object object, FILE* f);
 static void myvcs_tree_flatten(const char hex[41], const char* prefix, TreeEntryList* entries);
+static void myvcs_head_tree(TreeEntryList* entries);
+static bool tree_entry_equal(const TreeEntry* entry, uint32_t mode, const uint8_t hash[20]);
 static char* myvcs_author_name(void);
 static char* myvcs_author_email(void);
 static char* myvcs_committer_name(void);
 static char* myvcs_committer_email(void);
 static bool myvcs_head_commit(char out[41], char** ref_path);
 static bool myvcs_resolve(const char* name, char out[41]);
+static void myvcs_resolve_commit(const char* name, char out[41]);
 static bool myvcs_follow_ref(const char* ref_path, char out[41], int depth, char** final_ref);
 static void myvcs_commit_object_create(const char tree_hex[41], HexList parents, const char* message, char out[41]);
 static bool myvcs_commit_parse(Object object, CommitInfo* info);
@@ -183,6 +196,7 @@ static bool hex_hash_valid(const char* s, size_t length);
 static bool myvcs_branch_name_valid(const char* name);
 static void myvcs_branch_new_path(const char* name, char ref_path[DATABASE_PATH_LENGTH]);
 static const char* myvcs_branch_name_from_path(const char* ref_path);
+static void myvcs_head_write(const char* value);
 static void myvcs_head_write_branch(const char* name);
 static void myvcs_branch_collect(const char* dir, const char* prefix, StringList* names);
 static int myvcs_branch_name_compare(const void* a, const void* b);
@@ -216,6 +230,8 @@ int main(int argc, char** argv) {
 		myvcs_cat_file(&args);
 	} else if (strcmp(subcommand, "add") == 0) {
 		myvcs_add(&args);
+	} else if (strcmp(subcommand, "rm") == 0) {
+		myvcs_rm(&args);
 	} else if (strcmp(subcommand, "ls-files") == 0) {
 		myvcs_ls_files(&args);
 	} else if (strcmp(subcommand, "write-tree") == 0) {
@@ -477,16 +493,7 @@ void myvcs_add(Args* args) {
 	for (int i = 0; i < file_count; i++) {
 		const char* file_path = file_paths[i];
 
-		char* normal_path = normalise_path(file_path);
-		if (normal_path == NULL) {
-			fprintf(stderr, "error: could not normalise path '%s'\n", file_path);
-			exit(FAILURE_EXIT_CODE);
-		}
-
-		if (normal_path[0] == '/') {
-			fprintf(stderr, "error: absolute paths are not supported\n");
-			exit(FAILURE_EXIT_CODE);
-		}
+		char* normal_path = myvcs_path_clean(file_path);
 
 		// Files of the repository itself can not be added
 		const size_t default_len = strlen(DEFAULT_DATABASE_DIRECTORY);
@@ -497,11 +504,6 @@ void myvcs_add(Args* args) {
 			fprintf(stderr, "error: cannot add '%s', it is inside the repository folder\n", file_path);
 			exit(FAILURE_EXIT_CODE);
 		}
-
-		// Remove the trailing slash, an empty path means the whole repository
-		const size_t path_length = strlen(normal_path);
-		if (path_length > 1 && normal_path[path_length-1] == '/') normal_path[path_length-1] = '\0';
-		if (strcmp(normal_path, ".") == 0) normal_path[0] = '\0';
 
 		// Files missing from the disk are removed from the index, so deletes can be staged as well
 		const size_t removed = myvcs_index_remove_missing(&index, normal_path);
@@ -520,6 +522,135 @@ void myvcs_add(Args* args) {
 
 	free(file_paths);
 	myvcs_index_write(index);
+}
+
+void myvcs_rm(Args* args) {
+	const char* arg;
+	bool cached = false;
+	bool force = false;
+	bool recursive = false;
+
+	int path_count = 0;
+	const char** paths = malloc(args->argc * sizeof(char*));
+	assert(paths != NULL);
+
+	// Argument parsing
+	while ((arg = args_next(args)) != NULL) {
+		if (arg[0] == '-') {
+			if (strcmp(arg, "--cached") == 0) {
+				cached = true;
+			} else if (strcmp(arg, "-f") == 0) {
+				force = true;
+			} else if (strcmp(arg, "-r") == 0) {
+				recursive = true;
+			} else {
+				fprintf(stderr, "error: unsupported flag '%s'\n", arg);
+				exit(FAILURE_EXIT_CODE);
+			}
+			continue;
+		}
+		paths[path_count++] = arg;
+	}
+
+	if (path_count == 0) {
+		fprintf(stderr, "error: no files provided\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	TreeEntryList head = {0};
+	myvcs_head_tree(&head);
+
+	Index index = myvcs_index_read();
+	struct stat index_stat = {0};
+	char index_path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(index_path, "index");
+	stat(index_path, &index_stat);
+
+	// 1. Select the entries, a path matches itself and everything inside it
+	bool* selected = calloc(index.count + 1, sizeof(bool));
+	assert(selected != NULL);
+
+	for (int i = 0; i < path_count; i++) {
+		char* path = myvcs_path_clean(paths[i]);
+		const size_t length = strlen(path);
+		bool matched = false;
+
+		for (size_t j = 0; j < index.count; j++) {
+			const char* entry_path = index.entries[j].path;
+			const bool exact = strcmp(entry_path, path) == 0;
+			const bool inside = length == 0 || (strncmp(entry_path, path, length) == 0 && entry_path[length] == '/');
+			if (!exact && !inside) continue;
+
+			if (inside && !recursive) {
+				fprintf(stderr, "fatal: not removing '%s' recursively without -r\n", paths[i]);
+				exit(FAILURE_EXIT_CODE);
+			}
+			selected[j] = true;
+			matched = true;
+		}
+
+		if (!matched) {
+			fprintf(stderr, "fatal: '%s' did not match any files\n", paths[i]);
+			exit(FAILURE_EXIT_CODE);
+		}
+		free(path);
+	}
+
+	// 2. Check all of them before deleting anything, so that no unsaved work is lost
+	if (!force) {
+		bool safe = true;
+		size_t h = 0;
+
+		for (size_t i = 0; i < index.count; i++) {
+			if (!selected[i]) continue;
+			const IndexEntry* entry = &index.entries[i];
+
+			const char change = myvcs_worktree_compare(entry, &index_stat);
+			if (change == 'D') continue; // already gone from the disk
+
+			// Both lists are sorted by path
+			while (h < head.length && strcmp(head.data[h].path, entry->path) < 0) h++;
+			const bool in_head = h < head.length && strcmp(head.data[h].path, entry->path) == 0;
+
+			const bool edited = change == 'M';
+			const bool staged = !in_head || head.data[h].mode != entry->mode || memcmp(head.data[h].hash, entry->hash, 20) != 0;
+
+			if (edited && staged) {
+				fprintf(stderr, "error: '%s' has staged content different from both the file and the HEAD, use -f to force\n", entry->path);
+				safe = false;
+			} else if (staged && !cached) {
+				fprintf(stderr, "error: '%s' has changes staged in the index, use --cached to keep the file or -f to force\n", entry->path);
+				safe = false;
+			} else if (edited && !cached) {
+				fprintf(stderr, "error: '%s' has local modifications, use --cached to keep the file or -f to force\n", entry->path);
+				safe = false;
+			}
+		}
+
+		if (!safe) exit(FAILURE_EXIT_CODE);
+	}
+
+
+	// 3. Delete the files and drop their entries
+	size_t kept = 0;
+	for (size_t i = 0; i < index.count; i++) {
+		const IndexEntry entry = index.entries[i];
+		if (!selected[i]) {
+			index.entries[kept++] = entry;
+			continue;
+		}
+
+		if (!cached) myvcs_worktree_remove(entry.path);
+		fprintf(stdout, "rm '%s'\n", entry.path);
+		free((void*)entry.path);
+	}
+	index.count = kept;
+	myvcs_index_write(index);
+
+	for (size_t i = 0; i < head.length; i++) free(head.data[i].path);
+	array_free(&head);
+	free(selected);
+	free(paths);
 }
 
 void myvcs_ls_files(Args* args) {
@@ -1080,47 +1211,101 @@ void myvcs_tag(Args* args) {
 
 void myvcs_switch(Args* args) {
 	const char* arg;
-	const char* branch = NULL;
+	const char* name = NULL;
+	const char* rev = NULL;
 	bool create = false;
+	bool detach = false;
 
 	// Argument parsing
 	while ((arg = args_next(args)) != NULL) {
 		if (strcmp(arg, "-c") == 0) {
 			create = true;
+		} else if (strcmp(arg, "--detach") == 0) {
+			detach = true;
 		} else if (arg[0] == '-') {
 			fprintf(stderr, "error: unsupported flag '%s'\n", arg);
 			exit(FAILURE_EXIT_CODE);
-		} else if (branch == NULL) {
-			branch = arg;
+		} else if (name == NULL) {
+			name = arg;
+		} else if (rev == NULL) {
+			rev = arg;
 		} else {
 			fprintf(stderr, "error: too many arguments\n");
 			exit(FAILURE_EXIT_CODE);
 		}
 	}
 
-	if (branch == NULL) {
+	if (create && detach) {
+		fprintf(stderr, "error: -c and --detach can not be used together\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	if (rev != NULL && !create) {
+		fprintf(stderr, "error: too many arguments\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	if (name == NULL && !detach) {
 		fprintf(stderr, "error: branch name not provided\n");
 		exit(FAILURE_EXIT_CODE);
 	}
 
-	// TODO: implement switching to an existing branch
-	if (!create) {
-		fprintf(stderr, "error: switching to an existing branch is not supported, use -c to create one\n");
-		exit(FAILURE_EXIT_CODE);
-	}
-
 	char head_hex[41];
-	const bool has_head = myvcs_head_commit(head_hex, NULL);
+	char* head_ref = NULL;
+	const bool has_head = myvcs_head_commit(head_hex, &head_ref);
 
 	char ref_path[DATABASE_PATH_LENGTH];
-	myvcs_branch_new_path(branch, ref_path);
+	char hex[41];
 
-	// Without any commits there is nothing to point to, the first commit will create the branch
-	if (has_head) myvcs_ref_write(ref_path, head_hex);
+	if (create) {
+		myvcs_branch_new_path(name, ref_path);
 
-	// The new branch is at the same commit, so files and index stay as they are
-	myvcs_head_write_branch(branch);
-	fprintf(stderr, "Switched to a new branch '%s'\n", branch);
+		if (rev != NULL) {
+			myvcs_resolve_commit(rev, hex);
+			myvcs_checkout_commit(hex);
+			myvcs_ref_write(ref_path, hex);
+		} else if (has_head) {
+			// The new branch is at the same commit, so files and index stay as they are
+			myvcs_ref_write(ref_path, head_hex);
+		}
+		// Without any commits there is nothing to point to, the first commit will create the branch
+
+		myvcs_head_write_branch(name);
+		fprintf(stderr, "Switched to a new branch '%s'\n", name);
+	} else if (detach) {
+		myvcs_resolve_commit(name != NULL ? name : "HEAD", hex);
+		myvcs_checkout_commit(hex);
+		myvcs_head_write(hex);
+		fprintf(stderr, "HEAD is now at %.7s\n", hex);
+	} else {
+		if (!myvcs_branch_name_valid(name)) {
+			fprintf(stderr, "fatal: '%s' is not a valid branch name\n", name);
+			exit(FAILURE_EXIT_CODE);
+		}
+
+		const char* current = myvcs_branch_name_from_path(head_ref);
+		if (has_head && current != NULL && strcmp(current, name) == 0) {
+			fprintf(stderr, "Already on '%s'\n", name);
+			free(head_ref);
+			return;
+		}
+
+		myvcs_database_path(ref_path, "refs/heads/%s", name);
+		if (!myvcs_follow_ref(ref_path, hex, 0, NULL)) {
+			if (myvcs_resolve(name, hex)) {
+				fprintf(stderr, "fatal: '%s' is not a branch, use --detach to switch to a commit\n", name);
+			} else {
+				fprintf(stderr, "fatal: branch '%s' not found\n", name);
+			}
+			exit(FAILURE_EXIT_CODE);
+		}
+
+		myvcs_checkout_commit(hex);
+		myvcs_head_write_branch(name);
+		fprintf(stderr, "Switched to branch '%s'\n", name);
+	}
+
+	free(head_ref);
 }
 
 void myvcs_status(Args* args) {
@@ -1143,17 +1328,8 @@ void myvcs_status(Args* args) {
 
 	// Before the first commit HEAD is just an empty tree
 	TreeEntryList head = {0};
-	if (has_head) {
-		Object commit_object = myvcs_object_load(head_hex);
-		CommitInfo commit;
-		if (!myvcs_commit_parse(commit_object, &commit)) {
-			fprintf(stderr, "error: incomplete / corrupted commit %s\n", head_hex);
-			exit(FAILURE_EXIT_CODE);
-		}
-		myvcs_tree_flatten(commit.tree, "", &head);
-		myvcs_commit_info_free(&commit);
-		free(commit_object.base);
-	}
+	myvcs_head_tree(&head);
+
 
 	const Index index = myvcs_index_read();
 	struct stat index_stat = {0};
@@ -1448,6 +1624,25 @@ bool myvcs_path_in_database(const char* path) {
 	return inside;
 }
 
+// Cleans a path given by the user, an empty path means the whole repository
+char* myvcs_path_clean(const char* path) {
+	char* clean = normalise_path(path);
+	if (clean == NULL) {
+		fprintf(stderr, "error: could not normalise path '%s'\n", path);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	if (clean[0] == '/') {
+		fprintf(stderr, "error: absolute paths are not supported\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	const size_t length = strlen(clean);
+	if (length > 1 && clean[length-1] == '/') clean[length-1] = '\0';
+	if (strcmp(clean, ".") == 0) clean[0] = '\0';
+	return clean;
+}
+
 Object myvcs_object_load(const char hex[41]) {
 	char path[DATABASE_PATH_LENGTH];
 	myvcs_database_path(path, "objects/%c%c/%s", hex[0], hex[1], hex+2);
@@ -1685,30 +1880,37 @@ void myvcs_index_add_file(Index* index, const char* path) {
 
 	const Object object = myvcs_object_create_from_file("blob", path);
 
-	IndexEntry entry = {0};
-	sha1(object.size, object.data, entry.hash);
+	uint8_t hash[20];
+	sha1(object.size, object.data, hash);
 
 	char hex[41];
-	hash_to_string(entry.hash, hex);
+	hash_to_string(hash, hex);
 	myvcs_object_write(hex, object);
 	free(object.base);
 
-	entry.ctime_s = file_stat.st_ctimespec.tv_sec;
-	entry.ctime_ns = file_stat.st_ctimespec.tv_nsec;
-	entry.mtime_s = file_stat.st_mtimespec.tv_sec;
-	entry.mtime_ns = file_stat.st_mtimespec.tv_nsec;
+	myvcs_index_add(index, myvcs_index_entry_create(path, &file_stat, hash));
+}
 
-	entry.mode = mode_from_state(file_stat.st_mode);
-	entry.dev = file_stat.st_dev;
-	entry.ino = file_stat.st_ino;
-	entry.uid = file_stat.st_uid;
-	entry.gid = file_stat.st_gid;
-	entry.file_size = file_stat.st_size;
+// The entry gets its own copy of path
+IndexEntry myvcs_index_entry_create(const char* path, const struct stat* file_stat, const uint8_t hash[20]) {
+	IndexEntry entry = {0};
+	memcpy(entry.hash, hash, 20);
 
-	entry.path = strdup(path); // the index owns it
+	entry.ctime_s = file_stat->st_ctimespec.tv_sec;
+	entry.ctime_ns = file_stat->st_ctimespec.tv_nsec;
+	entry.mtime_s = file_stat->st_mtimespec.tv_sec;
+	entry.mtime_ns = file_stat->st_mtimespec.tv_nsec;
+
+	entry.mode = mode_from_state(file_stat->st_mode);
+	entry.dev = file_stat->st_dev;
+	entry.ino = file_stat->st_ino;
+	entry.uid = file_stat->st_uid;
+	entry.gid = file_stat->st_gid;
+	entry.file_size = file_stat->st_size;
+
+	entry.path = strdup(path);
 	assert(entry.path != NULL);
-
-	myvcs_index_add(index, entry);
+	return entry;
 }
 
 // Adds every file in the folder and its subfolders, "" is the whole repository
@@ -2068,6 +2270,351 @@ void myvcs_untracked_collect(const Index* index, const char* dir, StringList* pa
 	closedir(d);
 }
 
+// Deletes a file from the disk and the parent folders that become empty
+void myvcs_worktree_remove(const char* path) {
+	struct stat file_stat;
+	const bool exists = lstat(path, &file_stat) == 0;
+	if (exists && !file_exists(path)) return; // replaced by something that is not tracked
+
+	// If the file is already gone its empty folders still have to be removed
+	if (exists && unlink(path) != 0) {
+		fprintf(stderr, "error: could not delete '%s'\n", path);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	char* folder = strdup(path);
+	assert(folder != NULL);
+
+	char* slash;
+	while ((slash = strrchr(folder, '/')) != NULL) {
+		*slash = '\0';
+		if (rmdir(folder) != 0) break; // not empty
+	}
+
+	free(folder);
+}
+
+// Resolves a name to a commit, tags are followed
+void myvcs_resolve_commit(const char* name, char out[41]) {
+	if (!myvcs_resolve(name, out) || !myvcs_object_exists(out)) {
+		fprintf(stderr, "fatal: Not a valid object name %s\n", name);
+		exit(FAILURE_EXIT_CODE);
+	}
+	myvcs_peel_tag(out);
+	myvcs_object_expect_type(out, "commit");
+}
+
+// Trees can come from anywhere, so make sure a path stays inside the working directory
+bool myvcs_worktree_path_valid(const char* path) {
+	const char* part = path;
+	while (true) {
+		const size_t length = strcspn(part, "/");
+		if (length == 0) return false;
+		if (length == 1 && part[0] == '.') return false;
+		if (length == 2 && strncmp(part, "..", 2) == 0) return false;
+		if (length == 4 && strncasecmp(part, ".git", 4) == 0) return false;
+		if (length == strlen(DEFAULT_DATABASE_DIRECTORY) && strncasecmp(part, DEFAULT_DATABASE_DIRECTORY, length) == 0) return false;
+		if (part[length] == '\0') break;
+		part += length + 1;
+	}
+	return !myvcs_path_in_database(path);
+}
+
+// True if every file inside the folder is an index entry marked as removed
+static bool folder_only_has_removed(const Index* index, const bool* removed, const char* folder) {
+	DIR* d = opendir(folder);
+	if (d == NULL) return false;
+
+	bool result = true;
+	struct dirent* dir_entry;
+	while (result && (dir_entry = readdir(d)) != NULL) {
+		const char* name = dir_entry->d_name;
+		if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+
+		const size_t path_size = strlen(folder) + strlen(name) + 2;
+		char* path = malloc(path_size);
+		assert(path != NULL);
+		snprintf(path, path_size, "%s/%s", folder, name);
+
+		struct stat file_stat;
+		if (lstat(path, &file_stat) != 0) {
+			result = false;
+		} else if (S_ISDIR(file_stat.st_mode)) {
+			result = folder_only_has_removed(index, removed, path);
+		} else {
+			const size_t pos = myvcs_index_lower_bound(index, path);
+			result = pos < index->count && strcmp(index->entries[pos].path, path) == 0 && removed[pos];
+		}
+		free(path);
+	}
+
+	closedir(d);
+	return result;
+}
+
+// True if a file can be written to path once the removed entries are gone, without losing anything
+bool myvcs_worktree_can_write(const Index* index, const bool* removed, const char* path) {
+	char* copy = strdup(path);
+	assert(copy != NULL);
+	struct stat file_stat;
+	bool result = true;
+	bool parent_missing = false;
+
+	// Every parent has to be a folder, or a file that is about to be removed
+	for (char* p = copy; *p != '\0' && result; p++) {
+		if (*p != '/') continue;
+		*p = '\0';
+		const size_t pos = myvcs_index_lower_bound(index, copy);
+		const bool tracked = pos < index->count && strcmp(index->entries[pos].path, copy) == 0;
+
+		if (tracked && !removed[pos]) {
+			result = false;
+		} else if (!parent_missing) {
+			if (lstat(copy, &file_stat) != 0) {
+				parent_missing = true;
+			} else if (!S_ISDIR(file_stat.st_mode)) {
+				parent_missing = true;
+				result = tracked;
+			}
+		}
+		*p = '/';
+	}
+
+	// Nothing that stays in the index can be inside path
+	const size_t folder_size = strlen(path) + 2;
+	char* folder = malloc(folder_size);
+	assert(folder != NULL);
+	snprintf(folder, folder_size, "%s/", path);
+	for (size_t i = myvcs_index_lower_bound(index, folder); i < index->count && result; i++) {
+		if (strncmp(index->entries[i].path, folder, folder_size - 1) != 0) break;
+		if (!removed[i]) result = false;
+	}
+	free(folder);
+
+	if (result && !parent_missing && lstat(path, &file_stat) == 0) {
+		result = S_ISDIR(file_stat.st_mode) && folder_only_has_removed(index, removed, path);
+	}
+
+	free(copy);
+	return result;
+}
+
+// True if one of the parents is not a real folder, for example a symlink to somewhere else
+static bool parent_is_replaced(const char* path) {
+	char* copy = strdup(path);
+	assert(copy != NULL);
+	bool replaced = false;
+	for (char* p = copy; *p != '\0' && !replaced; p++) {
+		if (*p != '/') continue;
+		*p = '\0';
+		struct stat file_stat;
+		if (lstat(copy, &file_stat) != 0) break;
+		replaced = !S_ISDIR(file_stat.st_mode);
+		*p = '/';
+	}
+	free(copy);
+	return replaced;
+}
+
+// Removes a folder that only has empty folders inside, rmdir refuses anything else
+static void remove_empty_folder(const char* folder) {
+	DIR* d = opendir(folder);
+	if (d == NULL) return;
+
+	struct dirent* dir_entry;
+	while ((dir_entry = readdir(d)) != NULL) {
+		const char* name = dir_entry->d_name;
+		if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+
+		const size_t path_size = strlen(folder) + strlen(name) + 2;
+		char* path = malloc(path_size);
+		assert(path != NULL);
+		snprintf(path, path_size, "%s/%s", folder, name);
+
+		struct stat file_stat;
+		if (lstat(path, &file_stat) == 0 && S_ISDIR(file_stat.st_mode)) remove_empty_folder(path);
+		free(path);
+	}
+
+	closedir(d);
+	rmdir(folder);
+}
+
+// Writes a blob to the disk, replaces the file if it exists
+void myvcs_worktree_write(const TreeEntry* entry) {
+	char hex[41];
+	hash_to_string(entry->hash, hex);
+	Object object = myvcs_object_load(hex);
+
+	char* path = strdup(entry->path);
+	assert(path != NULL);
+	for (char* p = path; *p != '\0'; p++) {
+		if (*p == '/') {
+			*p = '\0';
+			mkdir(path, 0777); // EEXIST is fine
+			*p = '/';
+		}
+	}
+	free(path);
+
+	struct stat file_stat;
+	if (lstat(entry->path, &file_stat) == 0) {
+		if (S_ISDIR(file_stat.st_mode)) remove_empty_folder(entry->path);
+		else unlink(entry->path);
+	}
+
+	const int fd = open(entry->path, O_WRONLY | O_CREAT | O_EXCL, entry->mode == FILE_MODE_EXECUTABLE ? 0777 : 0666);
+	FILE* f = fd < 0 ? NULL : fdopen(fd, "wb");
+	if (f == NULL) {
+		fprintf(stderr, "error: could not open '%s' for writing\n", entry->path);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	const bool written = fwrite(object.data, 1, object.size, f) == object.size;
+	if (fclose(f) != 0 || !written) {
+		fprintf(stderr, "error: could not write '%s'\n", entry->path);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	free(object.base);
+}
+
+// Moves files and index from HEAD to another commit, HEAD itself is not changed
+// Everything is checked first, on a conflict nothing is touched
+void myvcs_checkout_commit(const char hex[41]) {
+	Object object = myvcs_object_load(hex);
+	CommitInfo commit;
+	if (!myvcs_commit_parse(object, &commit)) {
+		fprintf(stderr, "error: incomplete / corrupted commit %s\n", hex);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	TreeEntryList head = {0};
+	TreeEntryList target = {0};
+	myvcs_head_tree(&head);
+	myvcs_tree_flatten(commit.tree, "", &target);
+	myvcs_commit_info_free(&commit);
+	free(object.base);
+
+	Index index = myvcs_index_read();
+	struct stat index_stat = {0};
+	char index_path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(index_path, "index");
+	stat(index_path, &index_stat);
+
+	bool* removed = calloc(index.count + 1, sizeof(bool));
+	assert(removed != NULL);
+	ARRAY(const TreeEntry*) writes = {0};
+	StringList conflicts = {0};
+
+	// Both trees are sorted by path, so they can be walked together
+	size_t h = 0;
+	size_t t = 0;
+	while (h < head.length || t < target.length) {
+		int order;
+		if (h == head.length) order = 1;
+		else if (t == target.length) order = -1;
+		else order = strcmp(head.data[h].path, target.data[t].path);
+
+		const TreeEntry* old = order <= 0 ? &head.data[h++] : NULL;
+		const TreeEntry* new = order >= 0 ? &target.data[t++] : NULL;
+		if (old != NULL && new != NULL && tree_entry_equal(old, new->mode, new->hash)) continue; // same in both commits
+
+		const char* path = old != NULL ? old->path : new->path;
+		const size_t pos = myvcs_index_lower_bound(&index, path);
+		const IndexEntry* entry = NULL;
+		if (pos < index.count && strcmp(index.entries[pos].path, path) == 0) entry = &index.entries[pos];
+
+		// The index is already at the target
+		if (entry == NULL && new == NULL) continue;
+		if (entry != NULL && new != NULL && tree_entry_equal(new, entry->mode, entry->hash)) continue;
+
+		bool safe;
+		if (entry == NULL) {
+			safe = old == NULL; // otherwise its removal is staged
+		} else {
+			struct stat file_stat;
+			const char change = myvcs_worktree_compare(entry, &index_stat);
+			const bool missing = change == 'D' && lstat(path, &file_stat) != 0;
+			safe = old != NULL && tree_entry_equal(old, entry->mode, entry->hash) && // nothing staged
+			       (change == ' ' || missing) && !parent_is_replaced(path);
+		}
+
+		if (!safe) {
+			array_append(&conflicts, (char*)path);
+		} else if (new == NULL) {
+			removed[pos] = true;
+		} else {
+			if (new->mode != FILE_MODE_REGULAR && new->mode != FILE_MODE_EXECUTABLE) {
+				fprintf(stderr, "error: '%s' has an unsupported file type\n", path);
+				exit(FAILURE_EXIT_CODE);
+			}
+			if (!myvcs_worktree_path_valid(path)) {
+				fprintf(stderr, "error: invalid path '%s'\n", path);
+				exit(FAILURE_EXIT_CODE);
+			}
+			char blob_hex[41];
+			hash_to_string(new->hash, blob_hex);
+			if (!myvcs_object_exists(blob_hex)) {
+				fprintf(stderr, "error: missing object %s for '%s'\n", blob_hex, path);
+				exit(FAILURE_EXIT_CODE);
+			}
+			array_append(&writes, new);
+		}
+	}
+
+	// Files that are not on the disk yet must not overwrite anything
+	for (size_t i = 0; i < writes.length; i++) {
+		const char* path = writes.data[i]->path;
+		const size_t pos = myvcs_index_lower_bound(&index, path);
+		const bool tracked = pos < index.count && strcmp(index.entries[pos].path, path) == 0;
+		if (tracked && file_exists(path)) continue; // checked above
+		if (!myvcs_worktree_can_write(&index, removed, path)) array_append(&conflicts, (char*)path);
+	}
+
+	if (conflicts.length > 0) {
+		fprintf(stderr, "error: these files have changes that would be lost:\n");
+		for (size_t i = 0; i < conflicts.length; i++) fprintf(stderr, "\t%s\n", conflicts.data[i]);
+		fprintf(stderr, "commit or move them before you switch\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	// Removes go first, so that a file can become a folder
+	size_t kept = 0;
+	for (size_t i = 0; i < index.count; i++) {
+		const IndexEntry entry = index.entries[i];
+		if (removed[i]) {
+			myvcs_worktree_remove(entry.path);
+			free((void*)entry.path);
+		} else {
+			index.entries[kept++] = entry;
+		}
+	}
+	index.count = kept;
+
+	for (size_t i = 0; i < writes.length; i++) {
+		const TreeEntry* entry = writes.data[i];
+		myvcs_worktree_write(entry);
+
+		struct stat file_stat;
+		if (stat(entry->path, &file_stat) != 0) {
+			fprintf(stderr, "error: could not read '%s'\n", entry->path);
+			exit(FAILURE_EXIT_CODE);
+		}
+		myvcs_index_add(&index, myvcs_index_entry_create(entry->path, &file_stat, entry->hash));
+	}
+
+	if (kept > 0 || writes.length > 0 || file_exists(index_path)) myvcs_index_write(index);
+
+	array_free(&conflicts);
+	array_free(&writes);
+	free(removed);
+	for (size_t i = 0; i < head.length; i++) free(head.data[i].path);
+	array_free(&head);
+	for (size_t i = 0; i < target.length; i++) free(target.data[i].path);
+	array_free(&target);
+}
+
 uint32_t mode_from_state(mode_t mode) {
 	if (S_ISLNK(mode)) {
 		return FILE_MODE_SYMLINK;
@@ -2267,6 +2814,27 @@ void myvcs_tree_flatten(const char hex[41], const char* prefix, TreeEntryList* e
 		cursor = nul + 1 + 20;
 	}
 
+	free(object.base);
+}
+
+bool tree_entry_equal(const TreeEntry* entry, uint32_t mode, const uint8_t hash[20]) {
+	return entry->mode == mode && memcmp(entry->hash, hash, 20) == 0;
+}
+
+// Files of the commit HEAD points to, the list stays empty before the first commit
+void myvcs_head_tree(TreeEntryList* entries) {
+	char hex[41];
+	if (!myvcs_head_commit(hex, NULL)) return;
+
+	Object object = myvcs_object_load(hex);
+	CommitInfo commit;
+	if (!myvcs_commit_parse(object, &commit)) {
+		fprintf(stderr, "error: incomplete / corrupted commit %s\n", hex);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	myvcs_tree_flatten(commit.tree, "", entries);
+	myvcs_commit_info_free(&commit);
 	free(object.base);
 }
 
@@ -2688,8 +3256,8 @@ const char* myvcs_branch_name_from_path(const char* ref_path) {
 	return strncmp(ref_path, prefix, length) == 0 ? ref_path + length : NULL;
 }
 
-// Points HEAD to a branch
-void myvcs_head_write_branch(const char* name) {
+// value is a commit hash or "ref: " and the path of a ref
+void myvcs_head_write(const char* value) {
 	char head_path[DATABASE_PATH_LENGTH];
 	char lock_path[DATABASE_PATH_LENGTH];
 	myvcs_database_path(head_path, "HEAD");
@@ -2701,11 +3269,18 @@ void myvcs_head_write_branch(const char* name) {
 		exit(FAILURE_EXIT_CODE);
 	}
 
-	const bool written = fprintf(f, "ref: refs/heads/%s\n", name) > 0;
+	const bool written = fprintf(f, "%s\n", value) > 0;
 	if (fclose(f) != 0 || !written || rename(lock_path, head_path) != 0) {
 		fprintf(stderr, "error: could not update HEAD\n");
 		exit(FAILURE_EXIT_CODE);
 	}
+}
+
+// Points HEAD to a branch
+void myvcs_head_write_branch(const char* name) {
+	char value[DATABASE_PATH_LENGTH];
+	snprintf(value, sizeof(value), "ref: refs/heads/%s", name);
+	myvcs_head_write(value);
 }
 
 // True if ancestor can be reached from hex by following parents, a commit is its own ancestor
