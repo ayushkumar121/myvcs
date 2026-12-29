@@ -19,6 +19,8 @@ with AI tools used for learning and researching.
 - [x] ls-tree
 - [x] branch
 - [x] tag
+- [x] commit-tree
+- [x] update-ref
 - [ ] checkout
 - [ ] status
 - [ ] merge

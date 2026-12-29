@@ -95,6 +95,8 @@ typedef struct {
 	char hex[41];
 } Hex;
 
+typedef ARRAY(Hex) HexList;
+
 typedef struct {
 	const char* name;
 	size_t name_length;
@@ -131,6 +133,8 @@ static void myvcs_ls_tree(Args* args);
 static void myvcs_branch(Args* args);
 static void myvcs_tag(Args* args);
 static void myvcs_status(Args* args);
+static void myvcs_commit_tree(Args* args);
+static void myvcs_update_ref(Args* args);
 
 // Helpers
 static const char* myvcs_database_directory(void);
@@ -141,6 +145,9 @@ static Object myvcs_object_load(const char hex[41]);
 static Object myvcs_object_create_from_file(const char* type, const char* file_path);
 static void myvcs_object_write(const char hex[41], Object object);
 static bool myvcs_object_check_type(const char* type);
+static bool myvcs_object_exists(const char hex[41]);
+static void myvcs_object_expect_type(const char hex[41], const char* type);
+static void myvcs_ref_write(const char* ref_path, const char hex[41]);
 static Index myvcs_index_read(void);
 static void myvcs_index_add(Index* index, IndexEntry entry);
 static int myvcs_index_entry_compare(const void* a, const void* b);
@@ -160,6 +167,7 @@ static char* myvcs_committer_email(void);
 static bool myvcs_head_commit(char out[41], char** ref_path);
 static bool myvcs_resolve(const char* name, char out[41]);
 static bool myvcs_follow_ref(const char* ref_path, char out[41], int depth, char** final_ref);
+static void myvcs_commit_object_create(const char tree_hex[41], HexList parents, const char* message, char out[41]);
 static bool myvcs_commit_parse(Object object, CommitInfo* info);
 static void myvcs_commit_info_free(CommitInfo* info);
 static bool commit_parse_signature(const char* line, size_t length, CommitSignature* sig);
@@ -213,6 +221,10 @@ int main(int argc, char** argv) {
 		myvcs_tag(&args);
 	} else if (strcmp(subcommand, "status") == 0) {
 		myvcs_status(&args);
+	} else if (strcmp(subcommand, "commit-tree") == 0) {
+		myvcs_commit_tree(&args);
+	} else if (strcmp(subcommand, "update-ref") == 0) {
+		myvcs_update_ref(&args);
 	} else {
 		fprintf(stderr, "error: unknown subcommand %s\n", subcommand);
 		exit(FAILURE_EXIT_CODE);
@@ -605,11 +617,6 @@ void myvcs_commit(Args* args) {
 	char tree_hex[41];
 	hash_to_string(root->hash, tree_hex);
 
-	time_t now = time(NULL);
-
-	char tz[6];
-	strftime(tz, sizeof(tz), "%z", localtime(&now));
-
 	char* ref = NULL;
 	char parent_hash[41];
 	bool has_parent = myvcs_head_commit(parent_hash, &ref);
@@ -641,70 +648,18 @@ void myvcs_commit(Args* args) {
 		free(parent_commit_object.base);
 	}
 
-	const char* author_name = myvcs_author_name();
-	const char* author_email = myvcs_author_email();
-
-	if (author_name == NULL || author_email == NULL) {
-		fprintf(stderr, "error: env MYVCS_AUTHOR_NAME and MYVCS_AUTHOR_EMAIL are required for commit\n");
-		exit(FAILURE_EXIT_CODE);
+	HexList parents = {0};
+	if (has_parent) {
+		Hex parent;
+		memcpy(parent.hex, parent_hash, 41);
+		array_append(&parents, parent);
 	}
-
-	const char* committer_name = myvcs_committer_name();
-	if (committer_name == NULL) {
-		committer_name = author_name;
-	}
-	const char* committer_email = myvcs_committer_email();
-	if (committer_email == NULL) {
-		committer_email = author_email;
-	}
-
-	char parent_line[64] = "";
-	if (has_parent) snprintf(parent_line, sizeof(parent_line), "parent %.*s\n", 40, parent_hash);
-
-	size_t n1 = snprintf(NULL, 0, "tree %s\n%sauthor %s <%s> %lld %s\ncommitter %s <%s> %lld %s\n\n%s\n",
-	                     tree_hex, parent_line,
-	                     author_name, author_email, (long long)now, tz,
-	                     committer_name, committer_email, (long long)now, tz,
-	                     message);
-
-	size_t n2 = snprintf(NULL, 0, "commit %zu", n1);
-
-	size_t commit_object_size = n2+n1+1;
-	char* commit_object_data = malloc(commit_object_size+1);
-	if (commit_object_data == NULL) {
-		fprintf(stderr, "error: could not allocate memory for commit\n");
-		exit(FAILURE_EXIT_CODE);
-	}
-
-	snprintf(commit_object_data, commit_object_size, "commit %zu", n1);
-
-	snprintf(commit_object_data+n2+1, n1+1, "tree %s\n%sauthor %s <%s> %lld %s\ncommitter %s <%s> %lld %s\n\n%s\n",
-	         tree_hex, parent_line,
-	         author_name, author_email, (long long)now, tz,
-	         committer_name, committer_email, (long long)now, tz,
-	         message);
-
-	uint8_t commit_hash[20];
-	sha1(commit_object_size, (uint8_t*)commit_object_data, commit_hash);
-
-	Object commit_object = (Object) {
-		"commit", commit_object_size, (uint8_t*)commit_object_data, commit_object_data
-	};
 
 	char commit_hex[41];
-	hash_to_string(commit_hash, commit_hex);
+	myvcs_commit_object_create(tree_hex, parents, message, commit_hex);
+	array_free(&parents);
 
-	myvcs_object_write(commit_hex, commit_object);
-	free(commit_object_data);
-
-	FILE* f = fopen(ref, "wb");
-	if (f == NULL) {
-		fprintf(stderr, "error: could not open '%s' for writing\n", ref);
-		exit(FAILURE_EXIT_CODE);
-	}
-	fprintf(f, "%s\n", commit_hex);
-	fclose(f);
-
+	myvcs_ref_write(ref, commit_hex);
 	free(ref);
 }
 
@@ -1216,6 +1171,141 @@ void myvcs_status(Args* args) {
 	for (size_t j = 0; j < head.length; j++) free(head.data[j].path);
 	array_free(&head);
 	free(head_ref);
+}
+
+void myvcs_commit_tree(Args* args) {
+	const char* arg;
+	const char* tree = NULL;
+	const char* message = NULL;
+	HexList parents = {0};
+
+	// Argument parsing
+	while ((arg = args_next(args)) != NULL) {
+		if (arg[0] == '-') {
+			if (strcmp(arg, "-m") == 0) {
+				if (message != NULL) {
+					fprintf(stderr, "error: message already provided\n");
+					exit(FAILURE_EXIT_CODE);
+				}
+				message = args_next(args);
+			} else if (strcmp(arg, "-p") == 0) { // Repeated for merge commits
+				const char* rev = args_next(args);
+				if (rev == NULL) {
+					fprintf(stderr, "error: parent not provided\n");
+					exit(FAILURE_EXIT_CODE);
+				}
+
+				Hex parent;
+				if (!myvcs_resolve(rev, parent.hex) || !myvcs_object_exists(parent.hex)) {
+					fprintf(stderr, "fatal: Not a valid object name %s\n", rev);
+					exit(FAILURE_EXIT_CODE);
+				}
+				myvcs_peel_tag(parent.hex);
+				myvcs_object_expect_type(parent.hex, "commit");
+				array_append(&parents, parent);
+			} else {
+				fprintf(stderr, "error: unsupported flag '%s'\n", arg);
+				exit(FAILURE_EXIT_CODE);
+			}
+			continue;
+		}
+
+		if (tree == NULL) {
+			tree = arg;
+		} else {
+			fprintf(stderr, "error: too many arguments\n");
+			exit(FAILURE_EXIT_CODE);
+		}
+	}
+
+	if (tree == NULL) {
+		fprintf(stderr, "error: tree not provided\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	if (message == NULL) {
+		fprintf(stderr, "error: commit requires a message\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	char tree_hex[41];
+	if (!myvcs_resolve(tree, tree_hex) || !myvcs_object_exists(tree_hex)) {
+		fprintf(stderr, "fatal: Not a valid object name %s\n", tree);
+		exit(FAILURE_EXIT_CODE);
+	}
+	myvcs_object_expect_type(tree_hex, "tree");
+
+	// Only the object is created, no branch moves
+	char commit_hex[41];
+	myvcs_commit_object_create(tree_hex, parents, message, commit_hex);
+	fprintf(stdout, "%s\n", commit_hex);
+
+	array_free(&parents);
+}
+
+void myvcs_update_ref(Args* args) {
+	const char* arg;
+	const char* ref = NULL;
+	const char* rev = NULL;
+
+	// Argument parsing
+	while ((arg = args_next(args)) != NULL) {
+		if (arg[0] == '-') {
+			fprintf(stderr, "error: unsupported flag '%s'\n", arg);
+			exit(FAILURE_EXIT_CODE);
+		}
+
+		if (ref == NULL) {
+			ref = arg;
+		} else if (rev == NULL) {
+			rev = arg;
+		} else {
+			fprintf(stderr, "error: too many arguments\n");
+			exit(FAILURE_EXIT_CODE);
+		}
+	}
+
+	if (ref == NULL || rev == NULL) {
+		fprintf(stderr, "error: ref and new value are required\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	if (!folder_exists(myvcs_database_directory())) {
+		fprintf(stderr, "error: not a repository\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	// Anything else could overwrite files such as the index
+	if (strcmp(ref, "HEAD") != 0 && (strncmp(ref, "refs/", 5) != 0 || !myvcs_branch_name_valid(ref))) {
+		fprintf(stderr, "fatal: '%s' is not a valid ref, expected HEAD or refs/...\n", ref);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	char hex[41];
+	if (!myvcs_resolve(rev, hex) || !myvcs_object_exists(hex)) {
+		fprintf(stderr, "fatal: Not a valid object name %s\n", rev);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	// HEAD usually points to a branch, in that case the branch is what gets updated
+	char ref_path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(ref_path, "%s", ref);
+
+	char old_hex[41];
+	char* final_ref = NULL;
+	if (!myvcs_follow_ref(ref_path, old_hex, 0, &final_ref) && file_exists(final_ref)) {
+		fprintf(stderr, "error: corrupted ref '%s'\n", final_ref);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	// Branches and HEAD can only hold commits
+	const char* final_name = final_ref + strlen(myvcs_database_directory()) + 1;
+	if (strcmp(final_name, "HEAD") == 0 || strncmp(final_name, "refs/heads/", 11) == 0) {
+		myvcs_object_expect_type(hex, "commit");
+	}
+
+	myvcs_ref_write(final_ref, hex);
+	free(final_ref);
 }
 
 // Helpers
@@ -2230,6 +2320,110 @@ corrupt:
 void myvcs_commit_info_free(CommitInfo* info) {
 	array_free(&info->parents);
 	array_reset(&info->parents);
+}
+
+// Writes a commit object and stores its hash in out
+void myvcs_commit_object_create(const char tree_hex[41], HexList parents, const char* message, char out[41]) {
+	const char* author_name = myvcs_author_name();
+	const char* author_email = myvcs_author_email();
+
+	if (author_name == NULL || author_email == NULL) {
+		fprintf(stderr, "error: env MYVCS_AUTHOR_NAME and MYVCS_AUTHOR_EMAIL are required for commit\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	const char* committer_name = myvcs_committer_name();
+	if (committer_name == NULL) committer_name = author_name;
+	const char* committer_email = myvcs_committer_email();
+	if (committer_email == NULL) committer_email = author_email;
+
+	time_t now = time(NULL);
+	char tz[6];
+	strftime(tz, sizeof(tz), "%z", localtime(&now));
+
+	// Memory stream, because the number of parent lines varies
+	char* content = NULL;
+	size_t content_size = 0;
+	FILE* f = open_memstream(&content, &content_size);
+	if (f == NULL) {
+		fprintf(stderr, "error: could not allocate memory for commit\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	fprintf(f, "tree %s\n", tree_hex);
+	for (size_t i = 0; i < parents.length; i++) {
+		fprintf(f, "parent %s\n", parents.data[i].hex);
+	}
+	fprintf(f, "author %s <%s> %lld %s\n", author_name, author_email, (long long)now, tz);
+	fprintf(f, "committer %s <%s> %lld %s\n", committer_name, committer_email, (long long)now, tz);
+	fprintf(f, "\n%s\n", message);
+
+	if (fclose(f) != 0) {
+		fprintf(stderr, "error: could not allocate memory for commit\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	const size_t header_size = snprintf(NULL, 0, "commit %zu", content_size) + 1;
+	const size_t object_size = header_size + content_size;
+	uint8_t* object_data = malloc(object_size);
+	if (object_data == NULL) {
+		fprintf(stderr, "error: could not allocate memory for commit\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	snprintf((char*)object_data, header_size, "commit %zu", content_size);
+	memcpy(object_data + header_size, content, content_size);
+	free(content);
+
+	uint8_t hash[20];
+	sha1(object_size, object_data, hash);
+	hash_to_string(hash, out);
+
+	myvcs_object_write(out, (Object) {
+		"commit", object_size, object_data, object_data
+	});
+	free(object_data);
+}
+
+// ref_path is the full path, including the database directory
+void myvcs_ref_write(const char* ref_path, const char hex[41]) {
+	char path[DATABASE_PATH_LENGTH];
+	if (snprintf(path, sizeof(path), "%s", ref_path) >= (int)sizeof(path)) {
+		fprintf(stderr, "error: path too long '%s'\n", ref_path);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	// Create parent folders for names such as refs/heads/feature/login
+	for (char* p = path + strlen(myvcs_database_directory()) + 1; *p != '\0'; p++) {
+		if (*p == '/') {
+			*p = '\0';
+			mkdir(path, 0777); // EEXIST is fine
+			*p = '/';
+		}
+	}
+
+	FILE* f = fopen(path, "wb");
+	if (f == NULL) {
+		fprintf(stderr, "error: could not open '%s' for writing\n", path);
+		exit(FAILURE_EXIT_CODE);
+	}
+	fprintf(f, "%s\n", hex);
+	fclose(f);
+}
+
+bool myvcs_object_exists(const char hex[41]) {
+	char path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(path, "objects/%c%c/%s", hex[0], hex[1], hex+2);
+	return file_exists(path);
+}
+
+void myvcs_object_expect_type(const char hex[41], const char* type) {
+	Object object = myvcs_object_load(hex);
+	if (strcmp(object.type, type) != 0) {
+		fprintf(stderr, "error: object %s is a %s, not a %s\n", hex, object.type, type);
+		exit(FAILURE_EXIT_CODE);
+	}
+	free(object.base);
 }
 
 // "<name> <<email>> <timestamp> <tz>"
