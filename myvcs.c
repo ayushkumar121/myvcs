@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdarg.h>
 #include <ctype.h>
 #include <stdint.h>
 #include <string.h>
@@ -15,9 +16,9 @@
 #include "utils.h"
 #include "sha1.h"
 
-#define DATABASE_DIRECTORY ".myvcs"
+#define DEFAULT_DATABASE_DIRECTORY ".myvcs"
 #define MAIN_BRANCH_NAME   "main"
-#define OBJECT_PATH_LENGTH 64
+#define DATABASE_PATH_LENGTH 1024
 #define FAILURE_EXIT_CODE 128
 
 typedef struct {
@@ -83,6 +84,13 @@ typedef struct {
 
 typedef ARRAY(TreeEntry) TreeEntryList;
 
+// staged: HEAD vs index, unstaged: index vs disk
+typedef struct {
+	char staged;
+	char unstaged;
+	const char* path; // points into the index or the HEAD tree
+} StatusEntry;
+
 typedef struct {
 	char hex[41];
 } Hex;
@@ -122,8 +130,13 @@ static void myvcs_log(Args* args);
 static void myvcs_ls_tree(Args* args);
 static void myvcs_branch(Args* args);
 static void myvcs_tag(Args* args);
+static void myvcs_status(Args* args);
 
 // Helpers
+static const char* myvcs_database_directory(void);
+static void myvcs_database_path(char out[DATABASE_PATH_LENGTH], const char* format, ...) __attribute__((format(printf, 2, 3)));
+static bool myvcs_is_database_directory(const char* path);
+static bool myvcs_path_in_database(const char* path);
 static Object myvcs_object_load(const char hex[41]);
 static Object myvcs_object_create_from_file(const char* type, const char* file_path);
 static void myvcs_object_write(const char hex[41], Object object);
@@ -132,6 +145,9 @@ static Index myvcs_index_read(void);
 static void myvcs_index_add(Index* index, IndexEntry entry);
 static int myvcs_index_entry_compare(const void* a, const void* b);
 static void myvcs_index_write(Index index);
+static size_t myvcs_index_lower_bound(const Index* index, const char* path);
+static char myvcs_worktree_compare(const IndexEntry* entry, const struct stat* index_stat);
+static void myvcs_untracked_collect(const Index* index, const char* dir, StringList* paths);
 static uint32_t mode_from_state(mode_t mode);
 static TreeNode* myvcs_tree_build(Index index, size_t start, size_t end, size_t prefix_len);
 static void myvcs_tree_write(TreeNode* root);
@@ -195,6 +211,8 @@ int main(int argc, char** argv) {
 		myvcs_branch(&args);
 	} else if (strcmp(subcommand, "tag") == 0) {
 		myvcs_tag(&args);
+	} else if (strcmp(subcommand, "status") == 0) {
+		myvcs_status(&args);
 	} else {
 		fprintf(stderr, "error: unknown subcommand %s\n", subcommand);
 		exit(FAILURE_EXIT_CODE);
@@ -206,23 +224,28 @@ int main(int argc, char** argv) {
 void myvcs_init(Args* args) {
 	(void)args;
 
-	if (folder_exists(DATABASE_DIRECTORY)) {
+	if (folder_exists(myvcs_database_directory())) {
 		fprintf(stderr, "error: repository already exists\n");
 		exit(FAILURE_EXIT_CODE);
 	}
 
-	if (mkdir(DATABASE_DIRECTORY, 0777) != 0 && errno != EEXIST) {
-		fprintf(stderr, "error: could not create " DATABASE_DIRECTORY "\n");
+	if (mkdir(myvcs_database_directory(), 0777) != 0 && errno != EEXIST) {
+		fprintf(stderr, "error: could not create %s\n", myvcs_database_directory());
 		exit(FAILURE_EXIT_CODE);
 	}
 
-	mkdir(DATABASE_DIRECTORY "/objects", 0777);
-	mkdir(DATABASE_DIRECTORY "/refs", 0777);
-	mkdir(DATABASE_DIRECTORY "/refs/heads", 0777);
+	char path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(path, "objects");
+	mkdir(path, 0777);
+	myvcs_database_path(path, "refs");
+	mkdir(path, 0777);
+	myvcs_database_path(path, "refs/heads");
+	mkdir(path, 0777);
 
-	FILE *f = fopen(DATABASE_DIRECTORY "/HEAD", "w"); // current branch
+	myvcs_database_path(path, "HEAD");
+	FILE *f = fopen(path, "w"); // current branch
 	if (f == NULL) {
-		fprintf(stderr, "error: could not open " DATABASE_DIRECTORY "/HEAD\n");
+		fprintf(stderr, "error: could not open %s\n", path);
 		exit(FAILURE_EXIT_CODE);
 	}
 	fprintf(f, "ref: refs/heads/" MAIN_BRANCH_NAME "\n");
@@ -316,8 +339,8 @@ void myvcs_rev_parse(Args* args) {
 
         if (myvcs_resolve(name, hex)) {
             if (verify) {
-                char path[OBJECT_PATH_LENGTH];
-                snprintf(path, sizeof(path), DATABASE_DIRECTORY "/objects/%c%c/%s", hex[0], hex[1], hex+2);
+                char path[DATABASE_PATH_LENGTH];
+                myvcs_database_path(path, "objects/%c%c/%s", hex[0], hex[1], hex+2);
 
                 if (!file_exists(path)) {
                     fprintf(stderr, "fatal: Needed a single revision\n");
@@ -440,10 +463,12 @@ void myvcs_add_file(Args* args) {
 			exit(FAILURE_EXIT_CODE);
 		}
 
-		size_t db_directory_len = sizeof(DATABASE_DIRECTORY)-1;
-		if (strncmp(normal_path, DATABASE_DIRECTORY, db_directory_len) == 0 &&
-		        (normal_path[db_directory_len] == '\0' || normal_path[db_directory_len] == '/')) {
-			fprintf(stderr, "error: cannot add files from '" DATABASE_DIRECTORY "'\n");
+		// The default folder is always refused, even when MYVCS_DIR points somewhere else
+		const size_t default_len = strlen(DEFAULT_DATABASE_DIRECTORY);
+		const bool in_default = strncmp(normal_path, DEFAULT_DATABASE_DIRECTORY, default_len) == 0 &&
+		                        (normal_path[default_len] == '\0' || normal_path[default_len] == '/');
+		if (in_default || myvcs_path_in_database(normal_path)) {
+			fprintf(stderr, "error: cannot add '%s', it is inside the repository folder\n", file_path);
 			exit(FAILURE_EXIT_CODE);
 		}
 
@@ -872,14 +897,17 @@ void myvcs_branch(Args* args) {
 	const bool has_head = myvcs_head_commit(head_hex, &head_ref);
 
 	if (branch == NULL) { // Listing mode
-		const char* prefix = DATABASE_DIRECTORY "/refs/heads/";
+		char prefix[DATABASE_PATH_LENGTH];
+		myvcs_database_path(prefix, "refs/heads/");
 		const char* current = NULL;
 		if (head_ref != NULL && strncmp(head_ref, prefix, strlen(prefix)) == 0) {
 			current = head_ref + strlen(prefix);
 		}
 
 		StringList names = {0};
-		myvcs_branch_collect(DATABASE_DIRECTORY "/refs/heads", "", &names);
+		char refs_path[DATABASE_PATH_LENGTH];
+		myvcs_database_path(refs_path, "refs/heads");
+		myvcs_branch_collect(refs_path, "", &names);
 		qsort(names.data, names.length, sizeof(char*), myvcs_branch_name_compare);
 
 		for (size_t i = 0; i < names.length; i++) {
@@ -899,8 +927,8 @@ void myvcs_branch(Args* args) {
 		exit(FAILURE_EXIT_CODE);
 	}
 
-	char ref_path[1024];
-	snprintf(ref_path, sizeof(ref_path), DATABASE_DIRECTORY "/refs/heads/%s", branch);
+	char ref_path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(ref_path, "refs/heads/%s", branch);
 
 	if (file_exists(ref_path) || folder_exists(ref_path)) {
 		fprintf(stderr, "fatal: a branch named '%s' already exists\n", branch);
@@ -913,7 +941,7 @@ void myvcs_branch(Args* args) {
 	}
 
 	// Create parent folders for names such as feature/login
-	for (char* p = ref_path + strlen(DATABASE_DIRECTORY "/refs/heads/"); *p != '\0'; p++) {
+	for (char* p = ref_path + strlen(myvcs_database_directory()) + strlen("/refs/heads/"); *p != '\0'; p++) {
 		if (*p == '/') {
 			*p = '\0';
 			mkdir(ref_path, 0777); // EEXIST is fine
@@ -968,7 +996,7 @@ void myvcs_tag(Args* args) {
 		}
 	}
 
-	if (!folder_exists(DATABASE_DIRECTORY)) {
+	if (!folder_exists(myvcs_database_directory())) {
 		fprintf(stderr, "error: not a repository\n");
 		exit(FAILURE_EXIT_CODE);
 	}
@@ -980,7 +1008,9 @@ void myvcs_tag(Args* args) {
 		}
 
 		StringList names = {0};
-		myvcs_branch_collect(DATABASE_DIRECTORY "/refs/tags", "", &names);
+		char refs_path[DATABASE_PATH_LENGTH];
+		myvcs_database_path(refs_path, "refs/tags");
+		myvcs_branch_collect(refs_path, "", &names);
 		if (names.length > 0) qsort(names.data, names.length, sizeof(char*), myvcs_branch_name_compare);
 
 		for (size_t i = 0; i < names.length; i++) {
@@ -1003,8 +1033,8 @@ void myvcs_tag(Args* args) {
 		exit(FAILURE_EXIT_CODE);
 	}
 
-	char ref_path[1024];
-	snprintf(ref_path, sizeof(ref_path), DATABASE_DIRECTORY "/refs/tags/%s", tag);
+	char ref_path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(ref_path, "refs/tags/%s", tag);
 
 	if (file_exists(ref_path) || folder_exists(ref_path)) {
 		fprintf(stderr, "fatal: tag '%s' already exists\n", tag);
@@ -1020,8 +1050,8 @@ void myvcs_tag(Args* args) {
 	}
 
 	// myvcs_resolve accepts any 40 character hash, so make sure the object is there
-	char object_path[OBJECT_PATH_LENGTH];
-	snprintf(object_path, sizeof(object_path), DATABASE_DIRECTORY "/objects/%c%c/%s", hex[0], hex[1], hex+2);
+	char object_path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(object_path, "objects/%c%c/%s", hex[0], hex[1], hex+2);
 	if (!file_exists(object_path)) {
 		fprintf(stderr, "fatal: Not a valid object name %s\n", rev);
 		exit(FAILURE_EXIT_CODE);
@@ -1035,7 +1065,7 @@ void myvcs_tag(Args* args) {
 	}
 
 	// Create refs/tags and parent folders for names such as release/v1
-	for (char* p = ref_path + strlen(DATABASE_DIRECTORY "/refs/"); *p != '\0'; p++) {
+	for (char* p = ref_path + strlen(myvcs_database_directory()) + strlen("/refs/"); *p != '\0'; p++) {
 		if (*p == '/') {
 			*p = '\0';
 			mkdir(ref_path, 0777); // EEXIST is fine
@@ -1052,11 +1082,199 @@ void myvcs_tag(Args* args) {
 	fclose(f);
 }
 
+void myvcs_status(Args* args) {
+	const char* arg;
+	bool is_short = false;
+
+	// Argument parsing
+	while ((arg = args_next(args)) != NULL) {
+		if (strcmp(arg, "-s") == 0 || strcmp(arg, "--short") == 0) {
+			is_short = true;
+		} else {
+			fprintf(stderr, "error: unsupported argument '%s'\n", arg);
+			exit(FAILURE_EXIT_CODE);
+		}
+	}
+
+	char head_hex[41];
+	char* head_ref = NULL;
+	const bool has_head = myvcs_head_commit(head_hex, &head_ref);
+
+	// Before the first commit HEAD is just an empty tree
+	TreeEntryList head = {0};
+	if (has_head) {
+		Object commit_object = myvcs_object_load(head_hex);
+		CommitInfo commit;
+		if (!myvcs_commit_parse(commit_object, &commit)) {
+			fprintf(stderr, "error: incomplete / corrupted commit %s\n", head_hex);
+			exit(FAILURE_EXIT_CODE);
+		}
+		myvcs_tree_flatten(commit.tree, "", &head);
+		myvcs_commit_info_free(&commit);
+		free(commit_object.base);
+	}
+
+	const Index index = myvcs_index_read();
+	struct stat index_stat = {0};
+	char index_path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(index_path, "index");
+	stat(index_path, &index_stat);
+
+	// Both lists are sorted by path, so they can be walked together
+	ARRAY(StatusEntry) changes = {0};
+	size_t staged_count = 0;
+	size_t unstaged_count = 0;
+	size_t h = 0;
+	size_t i = 0;
+	while (h < head.length || i < index.count) {
+		int order;
+		if (h == head.length) order = 1;
+		else if (i == index.count) order = -1;
+		else order = strcmp(head.data[h].path, index.entries[i].path);
+
+		StatusEntry change = {' ', ' ', NULL};
+		if (order < 0) { // Only in HEAD
+			change.staged = 'D';
+			change.path = head.data[h++].path;
+		} else {
+			const IndexEntry* entry = &index.entries[i++];
+			change.path = entry->path;
+			change.unstaged = myvcs_worktree_compare(entry, &index_stat);
+
+			if (order > 0) { // Only in index
+				change.staged = 'A';
+			} else {
+				const TreeEntry* old = &head.data[h++];
+				if (old->mode != entry->mode || memcmp(old->hash, entry->hash, 20) != 0) change.staged = 'M';
+			}
+		}
+
+		if (change.staged != ' ') staged_count++;
+		if (change.unstaged != ' ') unstaged_count++;
+		if (change.staged != ' ' || change.unstaged != ' ') array_append(&changes, change);
+	}
+
+	StringList untracked = {0};
+	myvcs_untracked_collect(&index, "", &untracked);
+	if (untracked.length > 0) qsort(untracked.data, untracked.length, sizeof(char*), myvcs_branch_name_compare);
+
+	if (is_short) {
+		for (size_t j = 0; j < changes.length; j++) {
+			const StatusEntry* change = &changes.data[j];
+			fprintf(stdout, "%c%c %s\n", change->staged, change->unstaged, change->path);
+		}
+		for (size_t j = 0; j < untracked.length; j++) {
+			fprintf(stdout, "?? %s\n", untracked.data[j]);
+		}
+	} else {
+		char heads[DATABASE_PATH_LENGTH];
+		myvcs_database_path(heads, "refs/heads/");
+		if (head_ref == NULL) {
+			fprintf(stdout, "HEAD detached at %.7s\n", head_hex);
+		} else if (strncmp(head_ref, heads, strlen(heads)) == 0) {
+			fprintf(stdout, "On branch %s\n", head_ref + strlen(heads));
+		}
+		if (!has_head) fprintf(stdout, "\nNo commits yet\n");
+
+		if (staged_count > 0) {
+			fprintf(stdout, "\nChanges to be committed:\n");
+			for (size_t j = 0; j < changes.length; j++) {
+				const StatusEntry* change = &changes.data[j];
+				if (change->staged == ' ') continue;
+				const char* label = change->staged == 'A' ? "new file:" : change->staged == 'D' ? "deleted:" : "modified:";
+				fprintf(stdout, "\t%-11s %s\n", label, change->path);
+			}
+		}
+
+		if (unstaged_count > 0) {
+			fprintf(stdout, "\nChanges not staged for commit:\n");
+			for (size_t j = 0; j < changes.length; j++) {
+				const StatusEntry* change = &changes.data[j];
+				if (change->unstaged == ' ') continue;
+				fprintf(stdout, "\t%-11s %s\n", change->unstaged == 'D' ? "deleted:" : "modified:", change->path);
+			}
+		}
+
+		if (untracked.length > 0) {
+			fprintf(stdout, "\nUntracked files:\n");
+			for (size_t j = 0; j < untracked.length; j++) {
+				fprintf(stdout, "\t%s\n", untracked.data[j]);
+			}
+		}
+
+		if (staged_count == 0) {
+			if (unstaged_count > 0) fprintf(stdout, "\nno changes added to commit\n");
+			else if (untracked.length > 0) fprintf(stdout, "\nnothing added to commit but untracked files present\n");
+			else if (!has_head) fprintf(stdout, "\nnothing to commit\n");
+			else fprintf(stdout, "nothing to commit, working tree clean\n");
+		}
+	}
+
+	for (size_t j = 0; j < untracked.length; j++) free(untracked.data[j]);
+	array_free(&untracked);
+	array_free(&changes);
+	for (size_t j = 0; j < head.length; j++) free(head.data[j].path);
+	array_free(&head);
+	free(head_ref);
+}
+
 // Helpers
 
+// Repository folder: env MYVCS_DIR if set, otherwise .myvcs
+const char* myvcs_database_directory(void) {
+	const char* val = getenv("MYVCS_DIR");
+	if (val != NULL && val[0] != '\0') {
+		return val;
+	}
+	return DEFAULT_DATABASE_DIRECTORY;
+}
+
+// Writes "<database directory>/<formatted path>" to out, which must hold DATABASE_PATH_LENGTH bytes
+void myvcs_database_path(char out[DATABASE_PATH_LENGTH], const char* format, ...) {
+	const int prefix = snprintf(out, DATABASE_PATH_LENGTH, "%s/", myvcs_database_directory());
+
+	int n = 0;
+	if (prefix < DATABASE_PATH_LENGTH) {
+		va_list list;
+		va_start(list, format);
+		n = vsnprintf(out + prefix, DATABASE_PATH_LENGTH - prefix, format, list);
+		va_end(list);
+	}
+
+	if (prefix + n >= DATABASE_PATH_LENGTH) {
+		fprintf(stderr, "error: path too long in '%s'\n", myvcs_database_directory());
+		exit(FAILURE_EXIT_CODE);
+	}
+}
+
+// Compares the folders themselves, so "meta", "./meta" and "/home/me/meta" can all match
+bool myvcs_is_database_directory(const char* path) {
+	struct stat a, b;
+	return stat(path, &a) == 0 && stat(myvcs_database_directory(), &b) == 0 &&
+	       a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+// True if any folder in path is the database directory
+bool myvcs_path_in_database(const char* path) {
+	char* copy = strdup(path);
+	assert(copy != NULL);
+
+	bool inside = myvcs_is_database_directory(copy);
+	for (char* p = copy; *p != '\0' && !inside; p++) {
+		if (*p == '/' && p != copy) {
+			*p = '\0';
+			inside = myvcs_is_database_directory(copy);
+			*p = '/';
+		}
+	}
+
+	free(copy);
+	return inside;
+}
+
 Object myvcs_object_load(const char hex[41]) {
-	char path[OBJECT_PATH_LENGTH];
-	snprintf(path, sizeof(path), DATABASE_DIRECTORY "/objects/%c%c/%s", hex[0], hex[1], hex+2);
+	char path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(path, "objects/%c%c/%s", hex[0], hex[1], hex+2);
 
 	Buffer compressed = buffer_from_file(path);
 	Buffer uncompressed = zlib_uncompress(compressed.size, compressed.data);
@@ -1124,21 +1342,22 @@ Object myvcs_object_create_from_file(const char* type, const char* file_path) {
 }
 
 void myvcs_object_write(const char hex[41], Object object) {
-	if (!folder_exists(DATABASE_DIRECTORY)) {
+	if (!folder_exists(myvcs_database_directory())) {
 		fprintf(stderr, "error: not a repository\n");
 		exit(FAILURE_EXIT_CODE);
 	}
 
-	if (!folder_exists(DATABASE_DIRECTORY "/objects")) {
+	char path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(path, "objects");
+	if (!folder_exists(path)) {
 		fprintf(stderr, "error: corrupted repository\n");
 		exit(FAILURE_EXIT_CODE);
 	}
 
-	char path[OBJECT_PATH_LENGTH];
-	snprintf(path, sizeof(path), DATABASE_DIRECTORY "/objects/%c%c", hex[0], hex[1]);
+	myvcs_database_path(path, "objects/%c%c", hex[0], hex[1]);
 	mkdir(path, 0777);
 
-	snprintf(path, sizeof(path), DATABASE_DIRECTORY "/objects/%c%c/%s", hex[0], hex[1], hex+2);
+	myvcs_database_path(path, "objects/%c%c/%s", hex[0], hex[1], hex+2);
 
 	if (!file_exists(path)) {
 		Buffer compressed = zlib_compress(object.size, object.data);
@@ -1167,13 +1386,16 @@ bool myvcs_object_check_type(const char* type) {
 }
 
 Index myvcs_index_read(void) {
-	if (!file_exists(DATABASE_DIRECTORY "/index")) {
+	char path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(path, "index");
+
+	if (!file_exists(path)) {
 		return EMPTY_INDEX;
 	}
 
-	FILE* f = fopen(DATABASE_DIRECTORY "/index", "rb");
+	FILE* f = fopen(path, "rb");
 	if (f == NULL) {
-		fprintf(stderr, "error: could not open " DATABASE_DIRECTORY "/index\n");
+		fprintf(stderr, "error: could not open %s\n", path);
 		exit(FAILURE_EXIT_CODE);
 	}
 
@@ -1304,9 +1526,14 @@ void myvcs_index_write(Index index) {
 
 	uint8_t* write_buffer = malloc(buffer_cap);
 
-	FILE* f = fopen(DATABASE_DIRECTORY "/index.lock", "wb");
+	char index_path[DATABASE_PATH_LENGTH];
+	char lock_path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(index_path, "index");
+	myvcs_database_path(lock_path, "index.lock");
+
+	FILE* f = fopen(lock_path, "wb");
 	if (f == NULL) {
-		fprintf(stderr, "error: could not open " DATABASE_DIRECTORY "/index.lock\n");
+		fprintf(stderr, "error: could not open %s\n", lock_path);
 		exit(FAILURE_EXIT_CODE);
 	}
 
@@ -1404,12 +1631,122 @@ void myvcs_index_write(Index index) {
 		exit(FAILURE_EXIT_CODE);
 	}
 
-	if (rename(DATABASE_DIRECTORY "/index.lock", DATABASE_DIRECTORY "/index") != 0) {
+	if (rename(lock_path, index_path) != 0) {
 		fprintf(stderr, "error: could not update index\n");
 		exit(FAILURE_EXIT_CODE);
 	}
 
 	free(write_buffer);
+}
+
+// Compares a file on disk with its index entry: ' ' unchanged, 'M' modified, 'D' deleted
+char myvcs_worktree_compare(const IndexEntry* entry, const struct stat* index_stat) {
+	struct stat file_stat;
+	if (stat(entry->path, &file_stat) != 0 || !S_ISREG(file_stat.st_mode)) return 'D';
+
+	if (mode_from_state(file_stat.st_mode) != entry->mode) return 'M';
+
+	const uint32_t mtime_s = file_stat.st_mtimespec.tv_sec;
+	const uint32_t mtime_ns = file_stat.st_mtimespec.tv_nsec;
+	const uint32_t index_s = index_stat->st_mtimespec.tv_sec;
+	const uint32_t index_ns = index_stat->st_mtimespec.tv_nsec;
+
+	const bool same_stat = entry->file_size == (uint32_t)file_stat.st_size &&
+	                       entry->mtime_s == mtime_s && entry->mtime_ns == mtime_ns &&
+	                       entry->ctime_s == (uint32_t)file_stat.st_ctimespec.tv_sec &&
+	                       entry->ctime_ns == (uint32_t)file_stat.st_ctimespec.tv_nsec;
+
+	// A file edited right after "add" can keep the same size and timestamp,
+	// so timestamps are only trusted for files older than the index
+	const bool older_than_index = mtime_s < index_s || (mtime_s == index_s && mtime_ns < index_ns);
+	if (same_stat && older_than_index) return ' ';
+
+	Object object = myvcs_object_create_from_file("blob", entry->path);
+	uint8_t hash[20];
+	sha1(object.size, object.data, hash);
+	free(object.base);
+
+	return memcmp(hash, entry->hash, 20) == 0 ? ' ' : 'M';
+}
+
+// Position of the first index entry whose path is >= path
+size_t myvcs_index_lower_bound(const Index* index, const char* path) {
+	size_t low = 0;
+	size_t high = index->count;
+	while (low < high) {
+		const size_t mid = low + (high - low) / 2;
+		if (strcmp(index->entries[mid].path, path) < 0) low = mid + 1;
+		else high = mid;
+	}
+	return low;
+}
+
+// Appends files that are not in the index, dir is "" or ends with '/'
+// A folder without any tracked file is reported once as "folder/"
+void myvcs_untracked_collect(const Index* index, const char* dir, StringList* paths) {
+	DIR* d = opendir(dir[0] == '\0' ? "." : dir);
+	if (d == NULL) {
+		fprintf(stderr, "warning: could not open folder '%s'\n", dir);
+		return;
+	}
+
+	struct dirent* entry;
+	while ((entry = readdir(d)) != NULL) {
+		const char* name = entry->d_name;
+		if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+		if (strcmp(name, DEFAULT_DATABASE_DIRECTORY) == 0 || strcmp(name, ".git") == 0) continue;
+
+		const size_t path_size = strlen(dir) + strlen(name) + 2; // room for '/' and NUL
+		char* path = malloc(path_size);
+		if (path == NULL) {
+			fprintf(stderr, "error: out of memory\n");
+			exit(FAILURE_EXIT_CODE);
+		}
+		snprintf(path, path_size, "%s%s", dir, name);
+
+		struct stat file_stat;
+		if (lstat(path, &file_stat) != 0) {
+			free(path);
+			continue;
+		}
+
+		if (S_ISDIR(file_stat.st_mode)) {
+			if (myvcs_is_database_directory(path)) { // MYVCS_DIR can have any name
+				free(path);
+				continue;
+			}
+
+			strcat(path, "/");
+			const size_t pos = myvcs_index_lower_bound(index, path);
+			const bool has_tracked = pos < index->count && strncmp(index->entries[pos].path, path, strlen(path)) == 0;
+
+			if (has_tracked) {
+				myvcs_untracked_collect(index, path, paths);
+			} else {
+				// Empty folders are not reported
+				StringList inside = {0};
+				myvcs_untracked_collect(index, path, &inside);
+				const bool has_files = inside.length > 0;
+				for (size_t i = 0; i < inside.length; i++) free(inside.data[i]);
+				array_free(&inside);
+
+				if (has_files) {
+					array_append(paths, path);
+					continue; // the list owns path now
+				}
+			}
+		} else if (S_ISREG(file_stat.st_mode) || S_ISLNK(file_stat.st_mode)) {
+			const size_t pos = myvcs_index_lower_bound(index, path);
+			if (pos == index->count || strcmp(index->entries[pos].path, path) != 0) {
+				array_append(paths, path);
+				continue; // the list owns path now
+			}
+		}
+
+		free(path);
+	}
+
+	closedir(d);
 }
 
 uint32_t mode_from_state(mode_t mode) {
@@ -1650,13 +1987,16 @@ char* myvcs_committer_email(void) {
 bool myvcs_head_commit(char out[41], char** ref_path) {
 	if (ref_path != NULL) *ref_path = NULL;
 
-	if (!file_exists(DATABASE_DIRECTORY "/HEAD")) {
-		fprintf(stderr, "fatal: not a myvcs repository (missing " DATABASE_DIRECTORY "/HEAD)\n");
+	char head_path[DATABASE_PATH_LENGTH];
+	myvcs_database_path(head_path, "HEAD");
+
+	if (!file_exists(head_path)) {
+		fprintf(stderr, "fatal: not a myvcs repository (missing %s)\n", head_path);
 		exit(FAILURE_EXIT_CODE);
 	}
 
 	char* final_ref = NULL;
-	const bool found = myvcs_follow_ref(DATABASE_DIRECTORY "/HEAD", out, 0, &final_ref);
+	const bool found = myvcs_follow_ref(head_path, out, 0, &final_ref);
 
 	// Not found but the file exists: the ref is corrupt, not unborn
 	if (!found && final_ref != NULL && file_exists(final_ref)) {
@@ -1665,7 +2005,7 @@ bool myvcs_head_commit(char out[41], char** ref_path) {
 	}
 
 	// Detached HEAD: HEAD itself holds the hash, so there is no branch to report
-	if (final_ref != NULL && strcmp(final_ref, DATABASE_DIRECTORY "/HEAD") == 0) {
+	if (final_ref != NULL && strcmp(final_ref, head_path) == 0) {
 		free(final_ref);
 		final_ref = NULL;
 	}
@@ -1697,40 +2037,40 @@ bool myvcs_resolve(const char* name, char out[41]) {
     // Reject absolute paths and ".." so names can't escape the database directory
     if (name[0] == '\0' || name[0] == '/' || strstr(name, "..") != NULL) return false;
 
-    char ref_path[1024]; // This should be big enough
+    char ref_path[DATABASE_PATH_LENGTH]; // This should be big enough
 
     // .myvcs/<name> case
-    snprintf(ref_path, sizeof(ref_path), "%s/%s", DATABASE_DIRECTORY, name);
+    myvcs_database_path(ref_path, "%s", name);
     if (file_exists(ref_path)) {
         return myvcs_follow_ref(ref_path, out, 0, NULL);
     }
 
     // .myvcs/refs/tags/<name>
-    snprintf(ref_path, sizeof(ref_path), "%s/refs/tags/%s", DATABASE_DIRECTORY, name);
+    myvcs_database_path(ref_path, "refs/tags/%s", name);
     if (file_exists(ref_path)) {
         return myvcs_follow_ref(ref_path, out, 0, NULL);
     }
 
     // .myvcs/refs/heads/<name>
-    snprintf(ref_path, sizeof(ref_path), "%s/refs/heads/%s", DATABASE_DIRECTORY, name);
+    myvcs_database_path(ref_path, "refs/heads/%s", name);
     if (file_exists(ref_path)) {
         return myvcs_follow_ref(ref_path, out, 0, NULL);
     }
 
     // .myvcs/refs/remotes/<name>
-    snprintf(ref_path, sizeof(ref_path), "%s/refs/remotes/%s", DATABASE_DIRECTORY, name);
+    myvcs_database_path(ref_path, "refs/remotes/%s", name);
     if (file_exists(ref_path)) {
         return myvcs_follow_ref(ref_path, out, 0, NULL);
     }
 
     // .myvcs/refs/remotes/<name>/HEAD
-    snprintf(ref_path, sizeof(ref_path), "%s/refs/remotes/%s/HEAD", DATABASE_DIRECTORY, name);
+    myvcs_database_path(ref_path, "refs/remotes/%s/HEAD", name);
     if (file_exists(ref_path)) {
         return myvcs_follow_ref(ref_path, out, 0, NULL);
     }
 
     if (name_len >= 4 && isxdigit(name[0]) && isxdigit(name[1])) {
-        snprintf(ref_path, sizeof(ref_path), DATABASE_DIRECTORY "/objects/%c%c", name[0], name[1]);
+        myvcs_database_path(ref_path, "objects/%c%c", name[0], name[1]);
 
         DIR* dir = opendir(ref_path);
         if (dir == NULL) return false;
@@ -1811,17 +2151,17 @@ bool myvcs_follow_ref(const char* ref_path, char out[41], int depth, char** fina
         int target_len = (int)(ref_file.size - 5);
         if (target_len > 0 && target[target_len - 1] == '\n') target_len--; // trailing newline is optional
 
-        int n = snprintf(NULL, 0, "%s/%.*s", DATABASE_DIRECTORY, target_len, target);
+        int n = snprintf(NULL, 0, "%s/%.*s", myvcs_database_directory(), target_len, target);
         char* next_ref = malloc(n + 1);
         if (next_ref == NULL) {
             fprintf(stderr, "error: out of memory\n");
             exit(FAILURE_EXIT_CODE);
         }
-        snprintf(next_ref, n + 1, "%s/%.*s", DATABASE_DIRECTORY, target_len, target);
+        snprintf(next_ref, n + 1, "%s/%.*s", myvcs_database_directory(), target_len, target);
         free(ref_file.data);
 
-        // Reject absolute paths and ".." in the target (only the part after ".myvcs/")
-        const char* target_name = next_ref + strlen(DATABASE_DIRECTORY) + 1;
+        // Reject absolute paths and ".." in the target (only the part after the database directory)
+        const char* target_name = next_ref + strlen(myvcs_database_directory()) + 1;
         if (target_name[0] == '\0' || target_name[0] == '/' || strstr(target_name, "..") != NULL) {
             free(next_ref);
             return false;
