@@ -21,8 +21,8 @@ with AI tools used for learning and researching.
 - [x] tag
 - [x] commit-tree
 - [x] update-ref
+- [x] rm
 - [ ] checkout
-- [ ] status
 - [ ] merge
 - [ ] push
 - [ ] pull    
