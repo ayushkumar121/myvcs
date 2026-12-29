@@ -59,6 +59,8 @@ typedef struct {
 
 const char* args_next(Args* args);
 
+typedef ARRAY(char*) StringList;
+
 typedef struct {
 	size_t length;
 	const char* data;

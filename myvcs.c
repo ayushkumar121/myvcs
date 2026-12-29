@@ -110,6 +110,8 @@ static void myvcs_ls_files(Args* args);
 static void myvcs_write_tree(Args* args);
 static void myvcs_commit(Args* args);
 static void myvcs_log(Args* args);
+static void myvcs_ls_tree(Args* args);
+static void myvcs_branch(Args* args);
 
 // Helpers
 static Object myvcs_object_load(const char hex[41]);
@@ -135,6 +137,9 @@ static bool myvcs_commit_parse(Object object, CommitInfo* info);
 static void myvcs_commit_info_free(CommitInfo* info);
 static bool commit_parse_signature(const char* line, size_t length, CommitSignature* sig);
 static bool hex_hash_valid(const char* s, size_t length);
+static bool myvcs_branch_name_valid(const char* name);
+static void myvcs_branch_collect(const char* dir, const char* prefix, StringList* names);
+static int myvcs_branch_name_compare(const void* a, const void* b);
 
 // Zlib helpers
 static Buffer zlib_compress(size_t size, const void* data);
@@ -171,6 +176,10 @@ int main(int argc, char** argv) {
 		myvcs_commit(&args);
 	} else if (strcmp(subcommand, "log") == 0) {
 		myvcs_log(&args);
+	} else if (strcmp(subcommand, "ls-tree") == 0) {
+		myvcs_ls_tree(&args);
+	} else if (strcmp(subcommand, "branch") == 0) {
+		myvcs_branch(&args);
 	} else {
 		fprintf(stderr, "error: unknown subcommand %s\n", subcommand);
 		exit(FAILURE_EXIT_CODE);
@@ -741,6 +750,147 @@ void myvcs_log(Args* args) {
 	}
 
 	free(ref);
+}
+
+void myvcs_ls_tree(Args* args) {
+	const char* arg;
+	const char* rev = NULL;
+
+	// Argument parsing
+	while ((arg = args_next(args)) != NULL) {
+		if (arg[0] == '-') {
+			fprintf(stderr, "error: unsupported flag '%s'\n", arg);
+			exit(FAILURE_EXIT_CODE);
+		}
+
+		if (rev == NULL) {
+			rev = arg;
+		} else {
+			fprintf(stderr, "error: too many arguments\n");
+			exit(FAILURE_EXIT_CODE);
+		}
+	}
+
+	if (rev == NULL) {
+		fprintf(stderr, "error: tree-ish not provided\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	char hex[41];
+	if (!myvcs_resolve(rev, hex)) {
+		fprintf(stderr, "fatal: Not a valid object name %s\n", rev);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	Object object = myvcs_object_load(hex);
+
+	// A commit points at its tree, so follow it
+	if (strcmp(object.type, "commit") == 0) {
+		CommitInfo commit;
+		if (!myvcs_commit_parse(object, &commit)) {
+			fprintf(stderr, "error: incomplete / corrupted commit %s\n", hex);
+			exit(FAILURE_EXIT_CODE);
+		}
+
+		char tree_hex[41];
+		memcpy(tree_hex, commit.tree, 41);
+		myvcs_commit_info_free(&commit);
+		free(object.base);
+
+		object = myvcs_object_load(tree_hex);
+	}
+
+	if (strcmp(object.type, "tree") != 0) {
+		fprintf(stderr, "fatal: not a tree object\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	myvcs_tree_print(object, stdout);
+	free(object.base);
+}
+
+void myvcs_branch(Args* args) {
+	const char* arg;
+	const char* branch = NULL;
+
+	// Argument parsing
+	while ((arg = args_next(args)) != NULL) {
+		if (arg[0] == '-') {
+			fprintf(stderr, "error: unsupported flag '%s'\n", arg);
+			exit(FAILURE_EXIT_CODE);
+		}
+
+		if (branch == NULL) {
+			branch = arg;
+		} else {
+			fprintf(stderr, "error: too many arguments\n");
+			exit(FAILURE_EXIT_CODE);
+		}
+	}
+
+	char head_hex[41];
+	char* head_ref = NULL;
+	const bool has_head = myvcs_head_commit(head_hex, &head_ref);
+
+	if (branch == NULL) { // Listing mode
+		const char* prefix = DATABASE_DIRECTORY "/refs/heads/";
+		const char* current = NULL;
+		if (head_ref != NULL && strncmp(head_ref, prefix, strlen(prefix)) == 0) {
+			current = head_ref + strlen(prefix);
+		}
+
+		StringList names = {0};
+		myvcs_branch_collect(DATABASE_DIRECTORY "/refs/heads", "", &names);
+		qsort(names.data, names.length, sizeof(char*), myvcs_branch_name_compare);
+
+		for (size_t i = 0; i < names.length; i++) {
+			const bool is_current = current != NULL && strcmp(names.data[i], current) == 0;
+			fprintf(stdout, "%s%s\n", is_current ? "* " : "  ", names.data[i]);
+			free(names.data[i]);
+		}
+
+		array_free(&names);
+		free(head_ref);
+		return;
+	}
+
+	// Creating mode
+	if (!myvcs_branch_name_valid(branch)) {
+		fprintf(stderr, "fatal: '%s' is not a valid branch name\n", branch);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	char ref_path[1024];
+	snprintf(ref_path, sizeof(ref_path), DATABASE_DIRECTORY "/refs/heads/%s", branch);
+
+	if (file_exists(ref_path) || folder_exists(ref_path)) {
+		fprintf(stderr, "fatal: a branch named '%s' already exists\n", branch);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	if (!has_head) {
+		fprintf(stderr, "fatal: not a valid object name: HEAD\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	// Create parent folders for names such as feature/login
+	for (char* p = ref_path + strlen(DATABASE_DIRECTORY "/refs/heads/"); *p != '\0'; p++) {
+		if (*p == '/') {
+			*p = '\0';
+			mkdir(ref_path, 0777); // EEXIST is fine
+			*p = '/';
+		}
+	}
+
+	FILE* f = fopen(ref_path, "wb");
+	if (f == NULL) {
+		fprintf(stderr, "error: could not create branch '%s'\n", branch);
+		exit(FAILURE_EXIT_CODE);
+	}
+	fprintf(f, "%s\n", head_hex);
+	fclose(f);
+
+	free(head_ref);
 }
 
 // Helpers
@@ -1583,6 +1733,54 @@ bool hex_hash_valid(const char* s, size_t length) {
 		if (!isxdigit((unsigned char)s[i])) return false;
 	}
 	return true;
+}
+
+
+bool myvcs_branch_name_valid(const char* name) {
+	const size_t len = strlen(name);
+	if (len == 0 || len > 255) return false;
+
+	if (name[0] == '/' || name[0] == '.' || name[len - 1] == '/' || name[len - 1] == '.') return false;
+	if (strstr(name, "..") != NULL || strstr(name, "//") != NULL || strstr(name, "@{") != NULL) return false;
+	if (len >= 5 && strcmp(name + len - 5, ".lock") == 0) return false;
+
+	for (size_t i = 0; i < len; i++) {
+		const unsigned char c = (unsigned char)name[i];
+		if (c < 0x20 || c == 0x7F) return false;
+		if (c == ' ' || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\') return false;
+	}
+
+	return true;
+}
+
+// Walks refs/heads recursively and appends every branch name (e.g. "feature/login")
+void myvcs_branch_collect(const char* dir, const char* prefix, StringList* names) {
+	DIR* d = opendir(dir);
+	if (d == NULL) return;
+
+	struct dirent* entry;
+	while ((entry = readdir(d)) != NULL) {
+		if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+
+		char path[1024];
+		char name[1024];
+		snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name);
+		snprintf(name, sizeof(name), "%s%s", prefix, entry->d_name);
+
+		if (folder_exists(path)) {
+			char sub_prefix[1024];
+			snprintf(sub_prefix, sizeof(sub_prefix), "%s/", name);
+			myvcs_branch_collect(path, sub_prefix, names);
+		} else {
+			array_append(names, strdup(name));
+		}
+	}
+
+	closedir(d);
+}
+
+int myvcs_branch_name_compare(const void* a, const void* b) {
+	return strcmp(*(char* const*)a, *(char* const*)b);
 }
 
 // Generic helpers
