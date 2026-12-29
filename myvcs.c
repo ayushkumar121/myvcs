@@ -74,6 +74,15 @@ struct TreeNode {
 	Object object;
 };
 
+// A file inside a flattened tree, path is relative to the root
+typedef struct {
+	uint32_t mode;
+	uint8_t hash[20];
+	char* path;
+} TreeEntry;
+
+typedef ARRAY(TreeEntry) TreeEntryList;
+
 typedef struct {
 	char hex[41];
 } Hex;
@@ -112,6 +121,7 @@ static void myvcs_commit(Args* args);
 static void myvcs_log(Args* args);
 static void myvcs_ls_tree(Args* args);
 static void myvcs_branch(Args* args);
+static void myvcs_tag(Args* args);
 
 // Helpers
 static Object myvcs_object_load(const char hex[41]);
@@ -126,6 +136,7 @@ static uint32_t mode_from_state(mode_t mode);
 static TreeNode* myvcs_tree_build(Index index, size_t start, size_t end, size_t prefix_len);
 static void myvcs_tree_write(TreeNode* root);
 static void myvcs_tree_print(Object object, FILE* f);
+static void myvcs_tree_flatten(const char hex[41], const char* prefix, TreeEntryList* entries);
 static char* myvcs_author_name(void);
 static char* myvcs_author_email(void);
 static char* myvcs_committer_name(void);
@@ -140,6 +151,8 @@ static bool hex_hash_valid(const char* s, size_t length);
 static bool myvcs_branch_name_valid(const char* name);
 static void myvcs_branch_collect(const char* dir, const char* prefix, StringList* names);
 static int myvcs_branch_name_compare(const void* a, const void* b);
+static void myvcs_tag_object_create(const char target_hex[41], const char* name, const char* message, char out[41]);
+static void myvcs_peel_tag(char hex[41]);
 
 // Zlib helpers
 static Buffer zlib_compress(size_t size, const void* data);
@@ -180,6 +193,8 @@ int main(int argc, char** argv) {
 		myvcs_ls_tree(&args);
 	} else if (strcmp(subcommand, "branch") == 0) {
 		myvcs_branch(&args);
+	} else if (strcmp(subcommand, "tag") == 0) {
+		myvcs_tag(&args);
 	} else {
 		fprintf(stderr, "error: unknown subcommand %s\n", subcommand);
 		exit(FAILURE_EXIT_CODE);
@@ -686,6 +701,7 @@ void myvcs_log(Args* args) {
 			fprintf(stderr, "fatal: bad revision '%s'\n", rev);
 			exit(FAILURE_EXIT_CODE);
 		}
+		myvcs_peel_tag(commit_hash);
 	} else {
 		if (!has_head) {
 			fprintf(stderr, "error: your current branch does not have any commits yet\n");
@@ -755,12 +771,18 @@ void myvcs_log(Args* args) {
 void myvcs_ls_tree(Args* args) {
 	const char* arg;
 	const char* rev = NULL;
+	bool recursive = false;
 
 	// Argument parsing
 	while ((arg = args_next(args)) != NULL) {
 		if (arg[0] == '-') {
-			fprintf(stderr, "error: unsupported flag '%s'\n", arg);
-			exit(FAILURE_EXIT_CODE);
+			if (strcmp(arg, "-r") == 0) {
+				recursive = true;
+			} else {
+				fprintf(stderr, "error: unsupported flag '%s'\n", arg);
+				exit(FAILURE_EXIT_CODE);
+			}
+			continue;
 		}
 
 		if (rev == NULL) {
@@ -782,6 +804,7 @@ void myvcs_ls_tree(Args* args) {
 		exit(FAILURE_EXIT_CODE);
 	}
 
+	myvcs_peel_tag(hex);
 	Object object = myvcs_object_load(hex);
 
 	// A commit points at its tree, so follow it
@@ -792,12 +815,11 @@ void myvcs_ls_tree(Args* args) {
 			exit(FAILURE_EXIT_CODE);
 		}
 
-		char tree_hex[41];
-		memcpy(tree_hex, commit.tree, 41);
+		memcpy(hex, commit.tree, 41);
 		myvcs_commit_info_free(&commit);
 		free(object.base);
 
-		object = myvcs_object_load(tree_hex);
+		object = myvcs_object_load(hex);
 	}
 
 	if (strcmp(object.type, "tree") != 0) {
@@ -805,7 +827,24 @@ void myvcs_ls_tree(Args* args) {
 		exit(FAILURE_EXIT_CODE);
 	}
 
-	myvcs_tree_print(object, stdout);
+	if (recursive) {
+		TreeEntryList entries = {0};
+		myvcs_tree_flatten(hex, "", &entries);
+
+		for (size_t i = 0; i < entries.length; i++) {
+			const TreeEntry* entry = &entries.data[i];
+			char entry_hex[41];
+			hash_to_string(entry->hash, entry_hex);
+
+			const char* type = (entry->mode == FILE_MODE_SUBMODULE) ? "commit" : "blob";
+			fprintf(stdout, "%06o %s %s\t%s\n", entry->mode, type, entry_hex, entry->path);
+			free(entry->path);
+		}
+
+		array_free(&entries);
+	} else {
+		myvcs_tree_print(object, stdout);
+	}
 	free(object.base);
 }
 
@@ -893,6 +932,126 @@ void myvcs_branch(Args* args) {
 	free(head_ref);
 }
 
+void myvcs_tag(Args* args) {
+	const char* arg;
+	const char* tag = NULL;
+	const char* rev = NULL;
+	const char* message = NULL;
+	bool annotated = false;
+
+	// Argument parsing
+	while ((arg = args_next(args)) != NULL) {
+		if (arg[0] == '-') {
+			if (strcmp(arg, "-a") == 0) {
+				annotated = true;
+			} else if (strcmp(arg, "-m") == 0) {
+				message = args_next(args);
+				if (message == NULL) {
+					fprintf(stderr, "error: message not provided\n");
+					exit(FAILURE_EXIT_CODE);
+				}
+				annotated = true; // -m implies -a
+			} else {
+				fprintf(stderr, "error: unsupported flag '%s'\n", arg);
+				exit(FAILURE_EXIT_CODE);
+			}
+			continue;
+		}
+
+		if (tag == NULL) {
+			tag = arg;
+		} else if (rev == NULL) {
+			rev = arg;
+		} else {
+			fprintf(stderr, "error: too many arguments\n");
+			exit(FAILURE_EXIT_CODE);
+		}
+	}
+
+	if (!folder_exists(DATABASE_DIRECTORY)) {
+		fprintf(stderr, "error: not a repository\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	if (tag == NULL) { // Listing mode
+		if (annotated) {
+			fprintf(stderr, "error: tag name not provided\n");
+			exit(FAILURE_EXIT_CODE);
+		}
+
+		StringList names = {0};
+		myvcs_branch_collect(DATABASE_DIRECTORY "/refs/tags", "", &names);
+		if (names.length > 0) qsort(names.data, names.length, sizeof(char*), myvcs_branch_name_compare);
+
+		for (size_t i = 0; i < names.length; i++) {
+			fprintf(stdout, "%s\n", names.data[i]);
+			free(names.data[i]);
+		}
+
+		array_free(&names);
+		return;
+	}
+
+	// Creating mode
+	if (!myvcs_branch_name_valid(tag)) { // Tags follow the same naming rules
+		fprintf(stderr, "fatal: '%s' is not a valid tag name\n", tag);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	if (annotated && message == NULL) {
+		fprintf(stderr, "error: annotated tag requires a message\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	char ref_path[1024];
+	snprintf(ref_path, sizeof(ref_path), DATABASE_DIRECTORY "/refs/tags/%s", tag);
+
+	if (file_exists(ref_path) || folder_exists(ref_path)) {
+		fprintf(stderr, "fatal: tag '%s' already exists\n", tag);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	if (rev == NULL) rev = "HEAD";
+
+	char hex[41];
+	if (!myvcs_resolve(rev, hex)) {
+		fprintf(stderr, "fatal: Not a valid object name %s\n", rev);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	// myvcs_resolve accepts any 40 character hash, so make sure the object is there
+	char object_path[OBJECT_PATH_LENGTH];
+	snprintf(object_path, sizeof(object_path), DATABASE_DIRECTORY "/objects/%c%c/%s", hex[0], hex[1], hex+2);
+	if (!file_exists(object_path)) {
+		fprintf(stderr, "fatal: Not a valid object name %s\n", rev);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	// A lightweight tag points at the target itself, an annotated one at a new tag object
+	if (annotated) {
+		char target_hex[41];
+		memcpy(target_hex, hex, 41);
+		myvcs_tag_object_create(target_hex, tag, message, hex);
+	}
+
+	// Create refs/tags and parent folders for names such as release/v1
+	for (char* p = ref_path + strlen(DATABASE_DIRECTORY "/refs/"); *p != '\0'; p++) {
+		if (*p == '/') {
+			*p = '\0';
+			mkdir(ref_path, 0777); // EEXIST is fine
+			*p = '/';
+		}
+	}
+
+	FILE* f = fopen(ref_path, "wb");
+	if (f == NULL) {
+		fprintf(stderr, "error: could not create tag '%s'\n", tag);
+		exit(FAILURE_EXIT_CODE);
+	}
+	fprintf(f, "%s\n", hex);
+	fclose(f);
+}
+
 // Helpers
 
 Object myvcs_object_load(const char hex[41]) {
@@ -957,6 +1116,7 @@ Object myvcs_object_create_from_file(const char* type, const char* file_path) {
 		fprintf(stderr, "error: could not read entire file '%s'\n", file_path);
 		exit(FAILURE_EXIT_CODE);
 	}
+	fclose(f);
 
 	return (Object) {
 		type, object_size, object_data, object_data
@@ -1403,6 +1563,57 @@ void myvcs_tree_print(Object object, FILE* f) {
 	}
 }
 
+// Appends every file under the tree, sorted by full path (same order as the index)
+// Caller frees each path and the list
+void myvcs_tree_flatten(const char hex[41], const char* prefix, TreeEntryList* entries) {
+	Object object = myvcs_object_load(hex);
+	if (strcmp(object.type, "tree") != 0) {
+		fprintf(stderr, "error: object %s is a %s, not a tree\n", hex, object.type);
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	const uint8_t* cursor = object.data;
+	const uint8_t* end = object.data + object.size;
+
+	// Each entry is "<mode> <name>\0<20 byte hash>"
+	while (cursor < end) {
+		const uint8_t* space = memchr(cursor, ' ', end - cursor);
+		const uint8_t* nul = space != NULL ? memchr(space, '\0', end - space) : NULL;
+		if (nul == NULL || end - (nul + 1) < 20) {
+			fprintf(stderr, "error: corrupted tree %s\n", hex);
+			exit(FAILURE_EXIT_CODE);
+		}
+
+		const char* name = (const char*)space + 1;
+		const size_t path_size = strlen(prefix) + strlen(name) + 2; // room for '/' and NUL
+		char* path = malloc(path_size);
+		if (path == NULL) {
+			fprintf(stderr, "error: out of memory\n");
+			exit(FAILURE_EXIT_CODE);
+		}
+
+		TreeEntry entry = {0};
+		entry.mode = strtoul((const char*)cursor, NULL, 8);
+		memcpy(entry.hash, nul + 1, 20);
+		entry.path = path;
+
+		if (entry.mode == FILE_MODE_DIRECTORY) {
+			char sub_hex[41];
+			hash_to_string(entry.hash, sub_hex);
+			snprintf(path, path_size, "%s%s/", prefix, name);
+			myvcs_tree_flatten(sub_hex, path, entries);
+			free(path);
+		} else {
+			snprintf(path, path_size, "%s%s", prefix, name);
+			array_append(entries, entry);
+		}
+
+		cursor = nul + 1 + 20;
+	}
+
+	free(object.base);
+}
+
 char* myvcs_author_name(void) {
 	char* val = getenv("MYVCS_AUTHOR_NAME");
 	if (val != NULL) {
@@ -1781,6 +1992,73 @@ void myvcs_branch_collect(const char* dir, const char* prefix, StringList* names
 
 int myvcs_branch_name_compare(const void* a, const void* b) {
 	return strcmp(*(char* const*)a, *(char* const*)b);
+}
+
+// Writes an annotated tag object and stores its hash in out
+void myvcs_tag_object_create(const char target_hex[41], const char* name, const char* message, char out[41]) {
+	const char* tagger_name = myvcs_committer_name();
+	if (tagger_name == NULL) tagger_name = myvcs_author_name();
+	const char* tagger_email = myvcs_committer_email();
+	if (tagger_email == NULL) tagger_email = myvcs_author_email();
+
+	if (tagger_name == NULL || tagger_email == NULL) {
+		fprintf(stderr, "error: env MYVCS_AUTHOR_NAME and MYVCS_AUTHOR_EMAIL are required for annotated tags\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	time_t now = time(NULL);
+	char tz[6];
+	strftime(tz, sizeof(tz), "%z", localtime(&now));
+
+	Object target = myvcs_object_load(target_hex);
+
+	const char* format = "object %s\ntype %s\ntag %s\ntagger %s <%s> %lld %s\n\n%s\n";
+	size_t content_size = snprintf(NULL, 0, format, target_hex, target.type, name,
+	                               tagger_name, tagger_email, (long long)now, tz, message);
+	size_t header_size = snprintf(NULL, 0, "tag %zu", content_size) + 1;
+
+	size_t object_size = header_size + content_size;
+	char* object_data = malloc(object_size + 1);
+	if (object_data == NULL) {
+		fprintf(stderr, "error: could not allocate memory for tag\n");
+		exit(FAILURE_EXIT_CODE);
+	}
+
+	snprintf(object_data, header_size, "tag %zu", content_size);
+	snprintf(object_data + header_size, content_size + 1, format, target_hex, target.type, name,
+	         tagger_name, tagger_email, (long long)now, tz, message);
+
+	uint8_t hash[20];
+	sha1(object_size, (uint8_t*)object_data, hash);
+	hash_to_string(hash, out);
+
+	myvcs_object_write(out, (Object) {
+		"tag", object_size, (uint8_t*)object_data, object_data
+	});
+
+	free(object_data);
+	free(target.base);
+}
+
+// Follows annotated tags until hex is the hash of something that isn't a tag
+void myvcs_peel_tag(char hex[41]) {
+	while (true) {
+		Object object = myvcs_object_load(hex);
+		if (strcmp(object.type, "tag") != 0) {
+			free(object.base);
+			return;
+		}
+
+		// First line is always "object <hash>\n"
+		const char* data = (const char*)object.data;
+		if (object.size < 48 || memcmp(data, "object ", 7) != 0 || !hex_hash_valid(data + 7, 40) || data[47] != '\n') {
+			fprintf(stderr, "error: corrupted tag %s\n", hex);
+			exit(FAILURE_EXIT_CODE);
+		}
+
+		memcpy(hex, data + 7, 40);
+		free(object.base);
+	}
 }
 
 // Generic helpers

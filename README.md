@@ -16,6 +16,9 @@ with AI tools used for learning and researching.
 - [x] commit
 - [x] log
 - [x] rev-parse
+- [x] ls-tree
+- [x] branch
+- [x] tag
 - [ ] checkout
 - [ ] status
 - [ ] merge
