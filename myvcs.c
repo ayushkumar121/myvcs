@@ -23,6 +23,7 @@
 #define MAIN_BRANCH_NAME   "main"
 #define DATABASE_PATH_LENGTH 1024
 #define FAILURE_EXIT_CODE 128
+#define INDEX_FIELD_COUNT 10
 
 typedef struct {
 	const char* type;
@@ -1797,47 +1798,31 @@ Index myvcs_index_read(void) {
 	index.entries = malloc(index.count * sizeof(IndexEntry));
 
 	for (uint32_t i = 0; i < index.count; i++) {
-		uint32_t ctime_s, ctime_ns;
-		fread(&ctime_s, 4, 1, f);
-		index.entries[i].ctime_s = ntohl(ctime_s);
+		IndexEntry* entry = &index.entries[i];
 
-		fread(&ctime_ns, 4, 1, f);
-		index.entries[i].ctime_ns = ntohl(ctime_ns);
+		// The first 10 fields are all 32 bit big endian numbers
+		uint32_t fields[INDEX_FIELD_COUNT];
+		fread(fields, sizeof(uint32_t), INDEX_FIELD_COUNT, f);
+		for (int j = 0; j < INDEX_FIELD_COUNT; j++) fields[j] = ntohl(fields[j]);
 
-		uint32_t mtime_s, mtime_ns;
-		fread(&mtime_s, 4, 1, f);
-		index.entries[i].mtime_s = ntohl(mtime_s);
+		entry->ctime_s = fields[0];
+		entry->ctime_ns = fields[1];
+		entry->mtime_s = fields[2];
+		entry->mtime_ns = fields[3];
+		entry->dev = fields[4];
+		entry->ino = fields[5];
+		entry->mode = fields[6];
+		entry->uid = fields[7];
+		entry->gid = fields[8];
+		entry->file_size = fields[9];
 
-		fread(&mtime_ns, 4, 1, f);
-		index.entries[i].mtime_ns = ntohl(mtime_ns);
-
-		uint32_t dev, ino, mode, uid, gid;
-		fread(&dev, 4, 1, f);
-		index.entries[i].dev = ntohl(dev);
-
-		fread(&ino, 4, 1, f);
-		index.entries[i].ino = ntohl(ino);
-
-		fread(&mode, 4, 1, f);
-		index.entries[i].mode = ntohl(mode);
-
-		fread(&uid, 4, 1, f);
-		index.entries[i].uid = ntohl(uid);
-
-		fread(&gid, 4, 1, f);
-		index.entries[i].gid = ntohl(gid);
-
-		uint32_t file_size;
-		fread(&file_size, 4, 1, f);
-		index.entries[i].file_size = ntohl(file_size);
-
-		fread(index.entries[i].hash, 20, 1, f);
+		fread(entry->hash, 20, 1, f);
 
 		uint16_t flags;
 		fread(&flags, 2, 1, f);
-		index.entries[i].flags = ntohs(flags);
+		entry->flags = ntohs(flags);
 
-		size_t path_length = index.entries[i].flags & 0x0FFF;
+		size_t path_length = entry->flags & 0x0FFF;
 		if (path_length == 0xFFF) {
 			fprintf(stderr, "error: path length is too large\n");
 			exit(FAILURE_EXIT_CODE);
@@ -1847,7 +1832,7 @@ Index myvcs_index_read(void) {
 		fread(file_path, path_length, 1, f);
 		file_path[path_length] = '\0';
 
-		index.entries[i].path = file_path;
+		entry->path = file_path;
 
 		// Padding
 		size_t entry_size = (62 + path_length + 8) & ~(size_t)7;
@@ -2075,45 +2060,13 @@ void myvcs_index_write(Index index) {
 	for (uint32_t i = 0; i < index.count; i++) {
 		IndexEntry entry = index.entries[i];
 
-		uint32_t ctime_s = htonl(entry.ctime_s);
-		memcpy(write_buffer + offset, &ctime_s, 4);
-		offset += 4;
-
-		uint32_t ctime_ns = htonl(entry.ctime_ns);
-		memcpy(write_buffer + offset, &ctime_ns, 4);
-		offset += 4;
-
-		uint32_t mtime_s = htonl(entry.mtime_s);
-		memcpy(write_buffer + offset, &mtime_s, 4);
-		offset += 4;
-
-		uint32_t mtime_ns = htonl(entry.mtime_ns);
-		memcpy(write_buffer + offset, &mtime_ns, 4);
-		offset += 4;
-
-		uint32_t dev = htonl(entry.dev);
-		memcpy(write_buffer + offset, &dev, 4);
-		offset += 4;
-
-		uint32_t ino = htonl(entry.ino);
-		memcpy(write_buffer + offset, &ino, 4);
-		offset += 4;
-
-		uint32_t mode = htonl(entry.mode);
-		memcpy(write_buffer + offset, &mode, 4);
-		offset += 4;
-
-		uint32_t uid = htonl(entry.uid);
-		memcpy(write_buffer + offset, &uid, 4);
-		offset += 4;
-
-		uint32_t gid = htonl(entry.gid);
-		memcpy(write_buffer + offset, &gid, 4);
-		offset += 4;
-
-		uint32_t file_size = htonl(entry.file_size);
-		memcpy(write_buffer + offset, &file_size, 4);
-		offset += 4;
+		uint32_t fields[INDEX_FIELD_COUNT] = {
+			entry.ctime_s, entry.ctime_ns, entry.mtime_s, entry.mtime_ns,
+			entry.dev, entry.ino, entry.mode, entry.uid, entry.gid, entry.file_size
+		};
+		for (int j = 0; j < INDEX_FIELD_COUNT; j++) fields[j] = htonl(fields[j]);
+		memcpy(write_buffer + offset, fields, sizeof(fields));
+		offset += sizeof(fields);
 
 		memcpy(write_buffer + offset, index.entries[i].hash, 20);
 		offset += 20;
